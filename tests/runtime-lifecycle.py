@@ -134,15 +134,15 @@ done
 [ -e "$state/fail127" ] && exit 127
 echo "start $sub $$ $trust" >> "$state/calls.log"
 trap 'echo "term $sub $$" >> "$state/calls.log"; exit 143' TERM
-case "$sub" in
-  identity) echo "1:2:3|1:2:3"; exit 0 ;;
-  pick-folder) printf '{"ok":true,"path":"/foamy-picked"}\n'; exit 0 ;;
-  watch) printf '{"ok":true,"repoCount":0,"affectedCount":0,"repos":[]}\n'; exec cat > /dev/null ;;
-esac
 # Before the settings arrive the Service runs with no folders: never held.
-if [ "$folders" != "[]" ]; then
+if [ "$sub" = "identity" ] || [ "$sub" = "pick-folder" ] || [ "$folders" != "[]" ]; then
   for ((i = 0; i < 600; i++)); do grep -qx "$sub" "$state/block" 2>/dev/null || break; sleep 0.05; done
 fi
+case "$sub" in
+  identity) echo "end identity $$" >> "$state/calls.log"; echo "1:2:3|1:2:3"; exit 0 ;;
+  pick-folder) echo "end pick-folder $$" >> "$state/calls.log"; printf '{"ok":true,"path":"/foamy-picked"}\n'; exit 0 ;;
+  watch) printf '{"ok":true,"repoCount":0,"affectedCount":0,"repos":[]}\n'; exec cat > /dev/null ;;
+esac
 echo "end $sub $$" >> "$state/calls.log"
 case "$sub" in
   push | pull)
@@ -507,6 +507,23 @@ ShellRoot {
       var row = firstRow(view)
       var lfs = named(view, "githubLfsButton")
       check(keysBorders(view) === "[]", "lfs: no keys' border on open: " + keysBorders(view))
+      view.textKey("s", Qt.ControlModifier)
+      view.textKey("r", Qt.ControlModifier)
+      view.textKey("p", Qt.AltModifier)
+      check(!panel.editingSettings && !service.syncing, "lfs: modified letter keys do not trigger shortcuts")
+      view.LayoutMirroring.enabled = true
+      view.LayoutMirroring.childrenInherit = true
+      var rtlRow = firstRow(view)
+      var metaItem = collect(rtlRow, function(i) { return i.text === rtlRow.meta })[0]
+      var lfsBtn = named(rtlRow, "githubLfsButton")
+      var metaBox = metaItem.mapToItem(rtlRow, 0, 0)
+      var btnBox = lfsBtn.mapToItem(rtlRow, 0, 0)
+      check(btnBox.x + lfsBtn.width <= metaBox.x - Kit.FoamyStyle.gapSmall + 0.5,
+        "lfs: RTL mirrors LFS button before metaText without colliding: " + (btnBox.x + lfsBtn.width) + " vs " + metaBox.x)
+      view.LayoutMirroring.enabled = false
+      view.LayoutMirroring.childrenInherit = false
+      row = firstRow(view)
+      lfs = named(view, "githubLfsButton")
       view.moveRequested(0, 1)
       check(row && row.hasCursor, "lfs: Down: the row")
       check(keysBorders(view) === '["row repo"]', "lfs: Down: the keys' border on the row: " + keysBorders(view))
@@ -572,24 +589,39 @@ ShellRoot {
     }
   ]
 
-  // chooser: the folder the desktop's chooser returns fills the row and is saved.
+  // chooser: the folder the desktop's chooser returns fills the row and is saved,
+  // reopens Settings even if editingSettings was cleared while closed, and a
+  // failed save reloads folderRows back to the saved list.
   readonly property var chooserSteps: [
     function(next) {
-      panel.openSettings()
-      until(function() { return panel.popup.bodyItem !== null && panel.editingSettings }, "chooser: settings open", function() {
-        var saved = panel.bar.saved.length
-        panel.popup.bodyItem.browseRequested(0)
-        check(!panel.opened, "chooser: the popup is released for the chooser")
-        until(function() { return panel.opened && panel.editingSettings && !panel.returningFromBrowser && panel.bar.saved.length > saved },
-          "chooser: the chosen folder is saved", function() {
-            var entry = panel.bar.saved[panel.bar.saved.length - 1]
-            var folders = entry ? entry.settings.repositoryFolders : null
-            check(Array.isArray(folders) && JSON.stringify(folders) === JSON.stringify([{ path: "/foamy-picked", depth: 1 }]),
-              "chooser: the picked folder replaces the row's path: " + JSON.stringify(folders) + " " + panel.settingsError)
-            panel.close()
-            panel.settings = settingsWith(trustRepo)
-            until(function() { return !panel.opened && !service.busy }, "chooser: the popup closes", next)
-          })
+      block(["pick-folder"], function() {
+        panel.openSettings()
+        until(function() { return panel.popup.bodyItem !== null && panel.editingSettings }, "chooser: settings open", function() {
+          var saved = panel.bar.saved.length
+          panel.popup.bodyItem.browseRequested(0)
+          check(!panel.opened, "chooser: the popup is released for the chooser")
+          panel.closeSettings()
+          check(!panel.editingSettings, "chooser: editingSettings cleared while chooser is open")
+          block([])
+          until(function() { return panel.opened && !panel.returningFromBrowser && panel.bar.saved.length > saved },
+            "chooser: the chosen folder is saved", function() {
+              check(panel.editingSettings, "chooser: returning from chooser reopens Settings")
+              var entry = panel.bar.saved[panel.bar.saved.length - 1]
+              var folders = entry ? entry.settings.repositoryFolders : null
+              check(Array.isArray(folders) && JSON.stringify(folders) === JSON.stringify([{ path: "/foamy-picked", depth: 1 }]),
+                "chooser: the picked folder replaces the row's path: " + JSON.stringify(folders) + " " + panel.settingsError)
+              panel.prefs.moduleName = ""
+              panel.popup.bodyItem.setFolderPath(0, "/foamy-unsaved")
+              var folderField = collect(panel.popup.bodyItem, function(i) { return i.pasteError !== undefined && i.placeholderText === "~/Projects" })[0]
+              check(panel.prefs.error !== "" && folderField && folderField.text === "/foamy-picked",
+                "chooser: a failed folder save reloads folderRows: " + (folderField && folderField.text))
+              panel.prefs.moduleName = "foamy.github"
+              panel.prefs.error = ""
+              panel.close()
+              panel.settings = settingsWith(trustRepo)
+              until(function() { return !panel.opened && !service.busy }, "chooser: the popup closes", next)
+            })
+        })
       })
     }
   ]
@@ -776,7 +808,7 @@ ShellRoot {
   // and in the light run's.
   FileView { id: syncErrorFile; path: shell.state + "/syncerror"; printErrors: false }
   FileView { id: syncErrorRead; path: shell.state + "/syncerror"; blockLoading: true; printErrors: false }
-  readonly property string syncFailure: "fatal: could not read from the remote"
+  readonly property string syncFailure: "fatal: could not read from the remote https://git.example.invalid/" + "x".repeat(180)
   // A status check whose repository has `text` as its last fetch's error.
   function syncFailing(text, label, then) {
     syncErrorFile.setText(text)
@@ -820,6 +852,26 @@ ShellRoot {
       check(row && !row.hasCursor && error && error.text.indexOf(shell.syncFailure) >= 0,
         "ink: the row shows its fetch error, without the cursor: " + (row && row.hasCursor) + " " + (error && error.text))
       check(row && row.trusted && chip && chipText, "ink: the trusted row has its LFS chip: " + (row && row.trusted))
+      var tip = row ? row.errorTooltip : null
+      check(tip && tip.text.length === 200 && tip.text.slice(-1) === "…" && tip.width <= 360
+            && tip.contentItem && tip.contentItem.wrapMode === Text.Wrap,
+        "ink: the fetch error tooltip is capped, bounded and wrapped: len=" + (tip && tip.text.length) + " width=" + (tip && tip.width))
+      view.LayoutMirroring.enabled = true
+      view.LayoutMirroring.childrenInherit = true
+      var rtlRow = firstRow(view)
+      var rtlMeta = collect(rtlRow, function(i) { return i.text === rtlRow.meta })[0]
+      var rtlChip = named(rtlRow, "githubLfsChip")
+      var rtlMetaBox = rtlMeta.mapToItem(rtlRow, 0, 0)
+      var rtlChipBox = rtlChip.mapToItem(rtlRow, 0, 0)
+      check(rtlChipBox.x + rtlChip.width <= rtlMetaBox.x - Kit.FoamyStyle.gapSmall + 0.5,
+        "ink: RTL mirrors LFS chip before metaText without colliding: " + (rtlChipBox.x + rtlChip.width) + " vs " + rtlMetaBox.x)
+      view.LayoutMirroring.enabled = false
+      view.LayoutMirroring.childrenInherit = false
+      row = firstRow(view)
+      bar = named(row, "githubStateBar")
+      error = named(row, "githubRowError")
+      chip = named(row, "githubLfsChip")
+      chipText = named(row, "githubLfsChipText")
       // As text: a copy, not a reference that follows the item.
       var restBar = bar ? String(bar.color) : ""
       var restError = error ? String(error.color) : ""
@@ -853,6 +905,163 @@ ShellRoot {
           panel.close()
           until(function() { return !panel.opened && service.totals.failedRepos === 0 }, "ink: the popup closes", next)
         })
+      })
+    }
+  ]
+
+  // resilience: setTrusted revocation vs in-flight identityCheck, queued
+  // trust grants, legacy trust migration rollback safety, failed helper
+  // spawns (onRunningChanged) and finite helper deadlines.
+  readonly property var resilienceSteps: [
+    function(next) {
+      panel.settings = settingsWith([])
+      until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].trusted === false },
+        "resilience: untrusted baseline", next)
+    },
+    function(next) {
+      // Revoking trust while identityCheck is in flight cancels the check so
+      // its exit cannot re-grant trust.
+      block(["identity"], function() {
+        var starts = count("start identity")
+        panel.setTrusted({ path: "@REPO@", identity: "1:2:3|1:2:3" }, true)
+        until(function() { return count("start identity") > starts }, "resilience: identity check in flight", function() {
+          panel.setTrusted({ path: "@REPO@", identity: "1:2:3|1:2:3" }, false)
+          block([])
+          wait.waitFor(function() { return count("term identity") > 0 || count("end identity") > 0 }, 3000, function() {
+            var trustedNow = panel.prefs.effectiveSettings.trustedRepositories || []
+            check(trustedNow.length === 0 && panel.settingsError === "",
+              "resilience: revoking cancels in-flight identityCheck without re-granting: " + JSON.stringify(trustedNow) + " " + panel.settingsError)
+            next()
+          }, "resilience: cancelled identityCheck settles")
+        })
+      })
+    },
+    function(next) {
+      // Two setTrusted(repo, true) calls back-to-back queue instead of dropping the second.
+      var ends = count("end identity")
+      panel.setTrusted({ path: "@REPO@", identity: "1:2:3|1:2:3" }, true)
+      panel.setTrusted({ path: "/foamy-test/repo-b", identity: "1:2:3|1:2:3" }, true)
+      until(function() { return count("end identity") >= ends + 2 && !panel.prefs.busy },
+        "resilience: both queued identity checks finish", function() {
+          var trustedNow = panel.prefs.effectiveSettings.trustedRepositories || []
+          check(trustedNow.length === 2, "resilience: back-to-back setTrusted grants both repositories: " + JSON.stringify(trustedNow))
+          next()
+        })
+    },
+    function(next) {
+      // migrateLegacyTrust keeps trustRepositoryConfig if saving trustedRepositories fails.
+      var many = []
+      for (var i = 0; i < 256; i++)
+        many.push({ path: "/r/" + i, identity: "1:2:3|1:2:3" })
+      var savedBefore = panel.bar.saved.length
+      panel.prefs.pending = ({})
+      panel.legacyMigrated = false
+      panel.settings = { repositoryFolders: [{ depth: 1, path: "/foamy-test" }], inotifyEnabled: false,
+                         refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true, trustedRepositories: many }
+      var statuses = count("end status")
+      service.refresh()
+      until(function() { return !service.busy && count("end status") > statuses && panel.prefs.error !== "" },
+        "resilience: overflowing legacy trust migration fails", function() {
+          var cleared = panel.bar.saved.slice(savedBefore).some(function(e) { return e.settings.trustRepositoryConfig === false })
+          check(!cleared && !panel.legacyMigrated,
+            "resilience: legacy trust switch is kept when trustedRepositories fails to save: " + cleared)
+          panel.prefs.error = ""
+          panel.settings = { repositoryFolders: [{ depth: 1, path: "/foamy-test" }], inotifyEnabled: false,
+                             refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true, trustedRepositories: [] }
+          service.refresh()
+          until(function() {
+            return panel.legacyMigrated && panel.bar.saved.length > savedBefore
+              && panel.bar.saved[panel.bar.saved.length - 1].settings.trustRepositoryConfig === false
+          }, "resilience: legacy trust switch clears once trustedRepositories succeeds", function() {
+            panel.settings = settingsWith(trustRepo)
+            until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].complete === true },
+              "resilience: back to normal trusted repo", next)
+          })
+        })
+    },
+    function(next) {
+      // Failed-start settlement on identityCheck, folderPicker and Service helpers.
+      panel.identityCommandOverride = ["/nonexistent/foamy-identity"]
+      panel.setTrusted({ path: "/foamy-test/repo-c", identity: "1:2:3|1:2:3" }, true)
+      until(function() { return panel.settingsError === "Repository changed; refresh and try again." },
+        "resilience: failed identityCheck start settles", function() {
+          panel.identityCommandOverride = []
+          panel.settingsError = ""
+          panel.folderPickerCommandOverride = ["/nonexistent/foamy-picker"]
+          panel.browseFolder(0)
+          until(function() { return panel.opened && !panel.returningFromBrowser },
+            "resilience: failed folderPicker start settles", function() {
+              check(panel.editingSettings && panel.settingsError === "Couldn't open the folder browser. Enter a path instead.",
+                "resilience: failed folderPicker reopens Settings with error: " + panel.settingsError)
+              panel.folderPickerCommandOverride = []
+              panel.settingsError = ""
+              panel.close()
+              var repoCopy = Object.assign({}, service.repos[0])
+              service.helperCommandOverride = ["/nonexistent/foamy-helper"]
+              service.pushRepository(repoCopy)
+              until(function() { return !service.repositoryActionRunning && !service.busy },
+                "resilience: failed push start settles", function() {
+                  check(service.operationError === "Repository action failed",
+                    "resilience: failed push start reports error: " + service.operationError)
+                  service.fetch()
+                  until(function() { return !service.syncing && !service.busy },
+                    "resilience: failed fetch start settles", function() {
+                      check(service.operationError === "Repository synchronization failed",
+                        "resilience: failed fetch start reports error: " + service.operationError)
+                      service.refresh()
+                      until(function() { return !service.refreshing && !service.busy && service.status.ok === false },
+                        "resilience: failed status start settles", function() {
+                          service.helperCommandOverride = []
+                          service.operationErrors = []
+                          service.refresh()
+                          until(function() { return !service.busy && service.status.ok === true && service.repos.length === 1 },
+                            "resilience: recovers after failed helper starts", next)
+                        }, 3000)
+                    }, 3000)
+                }, 3000)
+            }, 3000)
+        }, 3000)
+    },
+    function(next) {
+      // Outer QML deadlines kill wedged finite helpers and settle state.
+      panel.identityTimeoutMs = 200
+      service.statusTimeoutMs = 250
+      service.syncTimeoutMs = 250
+      service.actionTimeoutMs = 250
+      block(["identity", "push", "fetch", "status"], function() {
+        panel.setTrusted({ path: "/foamy-test/repo-d", identity: "1:2:3|1:2:3" }, true)
+        until(function() { return panel.settingsError === "Repository changed; refresh and try again." },
+          "resilience: wedged identityCheck times out", function() {
+            panel.settingsError = ""
+            service.pushRepository(service.repos[0])
+            until(function() { return !service.repositoryActionRunning && service.operationError !== "" },
+              "resilience: wedged push times out", function() {
+                check(service.operationError === "Git operation timed out. Check the repository in lazygit before retrying.",
+                  "resilience: wedged push timeout message: " + service.operationError)
+                until(function() { return !service.refreshing && service.status.ok === false },
+                  "resilience: wedged status after push times out", function() {
+                    check(service.lastError === "Git inspection timed out. Open the repository in lazygit and retry.",
+                      "resilience: wedged status timeout message: " + service.lastError)
+                    service.fetch()
+                    until(function() { return !service.syncing && service.operationError !== "" },
+                      "resilience: wedged fetch times out", function() {
+                        check(service.operationError === "Git operation timed out. Check the repository in lazygit before retrying.",
+                          "resilience: wedged fetch timeout message: " + service.operationError)
+                        panel.identityTimeoutMs = 10000
+                        service.statusTimeoutMs = 120000
+                        service.syncTimeoutMs = 300000
+                        service.actionTimeoutMs = 90000
+                        service.operationErrors = []
+                        block([])
+                        until(function() { return !service.refreshing }, "resilience: post-fetch status settles", function() {
+                          service.refresh()
+                          until(function() { return !service.busy && service.status.ok === true && service.repos.length === 1 },
+                            "resilience: recovers after finite helper timeouts", next)
+                        })
+                      }, 3000)
+                  }, 3000)
+              }, 3000)
+          }, 3000)
       })
     }
   ]
@@ -948,7 +1157,7 @@ RUNS = [
     (
         "",
         "[].concat(unloadSteps, trustSteps, folderSteps, lfsSteps, chooserSteps, errorSteps, languageSteps,"
-        " footerSteps, inkSteps, ipcSteps)",
+        " footerSteps, inkSteps, resilienceSteps, ipcSteps)",
         # A dark theme with a dim red, for the warning line's and the ink
         # scene's contrast checks.
         KIT / "tests/fixtures/themes/dim-red.toml",

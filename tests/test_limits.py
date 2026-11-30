@@ -167,7 +167,7 @@ class GitLimitsTest(HelperTest):
         # A push (run without a namespace) may leave background work behind.
         marker = self.root / "background-completed"
         self.script(
-            f"if name == 'for-each-ref':\n  print('origin/main')\n  sys.exit(0)\n"
+            f"if name == 'for-each-ref':\n  os.write(1, b'refs/remotes/origin/main\\0origin/main\\n')\n  sys.exit(0)\n"
             "if name == 'rev-list':\n  print('0\\t1')\n  sys.exit(0)\n"
             f"if name == 'push':\n  if os.fork() == 0:\n    os.close(1)\n    os.close(2)\n    time.sleep(.1)\n"
             f"    open({str(marker)!r}, 'w').close()\n  sys.exit(0)"

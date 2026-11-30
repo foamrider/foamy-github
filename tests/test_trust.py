@@ -361,6 +361,87 @@ class TrustModelTest(Case):
         self.assertEqual(os.fsencode(row["upstream"]), b"up\xff")
         self.assertEqual(row["ahead"], 1)
 
+    def test_crafted_upstream_merge_never_injects_rev_list_options(self):
+        # Untrusted .git/config with branch.*.remote = . and branch.*.merge =
+        # refs/heads/--output=... makes %(upstream:short) emit --output=...,
+        # which rev-list must never parse as a command-line option.
+        target = self.root / "injected"
+        git_target = self.path / ".git/injected"
+        merge_ref = f"refs/heads/--output={target}"
+        self.repo_git("config", "branch.main.remote", ".")
+        for candidate in (merge_ref, f"refs/heads/--output={git_target}"):
+            self.repo_git("config", "branch.main.merge", candidate)
+            for mode in ("untrusted", "trusted", "no-bwrap"):
+                with self.subTest(candidate=candidate, mode=mode):
+                    if mode == "no-bwrap":
+                        self.without_bwrap()
+                    else:
+                        self.env["PATH"] = "/usr/bin"
+                    row = self.status_row(trust_all=(mode == "trusted"))
+                    self.assertFalse(row["complete"], row)
+                    injected = [
+                        p.name
+                        for base in (self.root, self.path / ".git")
+                        for p in base.iterdir()
+                        if p.name.startswith("injected")
+                    ]
+                    self.assertEqual(injected, [], f"rev-list parsed upstream as --output in {mode} mode")
+        self.env["PATH"] = "/usr/bin"
+        # When a valid --output=... ref genuinely exists, full-ref rev-list
+        # counts commits safely and keeps the short upstream name for display.
+        self.repo_git("config", "branch.main.merge", merge_ref)
+        head = self.repo_git("rev-parse", "HEAD").strip()
+        (self.path / ".git/packed-refs").write_text(f"{head} {merge_ref}\n")
+        row = self.status_row()
+        injected = [p.name for p in self.root.iterdir() if p.name.startswith("injected")]
+        self.assertEqual(injected, [])
+        self.assertTrue(row["complete"], row["error"])
+        self.assertEqual((row["ahead"], row["behind"], row["upstream"]), (0, 0, f"--output={target}"))
+        (self.path / ".git/packed-refs").unlink()
+        # Malformed upstream refs (dot components, .., @{, .lock) fail closed.
+        for bad in (
+            f"--output={target}",
+            f"refs/heads/--output={git_target}",
+            "refs/heads/a..b",
+            "refs/heads/a@{0}",
+            "refs/heads/x.lock",
+        ):
+            with self.subTest(bad=bad):
+                self.repo_git("config", "branch.main.merge", bad)
+                row = self.status_row()
+                self.assertFalse(row["complete"], row)
+                assert_cataloged(self, row["error"])
+
+    @needs_bwrap
+    def test_untrusted_read_commands_mount_git_directories_read_only(self):
+        worktree = self.linked_worktree()
+        self.fake(
+            "git",
+            f"""import errno, os, sys
+args = sys.argv[1:]
+if "--version" not in args:
+  for var in ("GIT_DIR", "GIT_COMMON_DIR"):
+    target = os.environ.get(var, "")
+    if not target:
+      sys.stderr.write(f"fatal: {{var}} missing in namespace\\n")
+      sys.exit(99)
+    try:
+      open(target + "/ro-probe", "w").close()
+    except OSError as exc:
+      if exc.errno == errno.EROFS:
+        continue
+      sys.stderr.write(f"fatal: {{var}} raised errno {{exc.errno}}, expected EROFS\\n")
+      sys.exit(99)
+    sys.stderr.write(f"fatal: {{var}} was writable inside untrusted read namespace\\n")
+    sys.exit(99)
+os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        row = self.status_row(worktree)
+        self.assertTrue(row["complete"], row["error"])
+        watched = self.watch_plan(worktree)["repos"][0]
+        self.assertTrue(watched["complete"], watched["error"])
+
     def test_global_filter_selected_by_repository_attributes_is_off(self):
         # A trusted global filter (e.g. Git LFS) can be steered by repository config.
         # The user's config is read in the namespace too, so only the overrides

@@ -8,6 +8,7 @@ import "kit"
 import "Model.js" as Model
 import "Preferences.js" as Schema
 import "kit/FoamyPrefs.js" as Prefs
+import "kit/FoamyText.js" as FoamyText
 
 // The popup body: header, repository list (one keyboard/pointer cursor) and
 // the settings page. Data comes from `service` (the Service singleton, or a
@@ -18,7 +19,7 @@ PanelKeyCatcher {
   property QtObject service: null
   property var settings: ({})
   // The Panel's FoamyPrefsQueue, which the interval dropdowns save through.
-  property QtObject queue: null
+  property FoamyPrefsQueue queue: null
   property bool opened: true
   property bool editingSettings: false
   property bool saving: false
@@ -123,10 +124,12 @@ PanelKeyCatcher {
   onTabRequested: function (direction) {
     root.switchPanelRequested(direction)
   }
-  onTextKey: function (text) {
+  onTextKey: function (text, modifiers) {
+    if (!cursor.plain(modifiers))
+      return
     if (text === "s" || text === "S")
       root.settingsRequested()
-    else if ((text === "r" || text === "R") && !root.busy)
+    else if ((text === "r" || text === "R") && root.service && !root.busy)
       root.service.fetch()
     else if (text === "p" || text === "P")
       root.pullAll()
@@ -140,6 +143,14 @@ PanelKeyCatcher {
     loadFolders()
     settingsPage.resetScroll()
     Qt.callLater(settingsPage.focusBack)
+  }
+
+  Connections {
+    target: root.queue
+    function onFailed(key) {
+      if (key === "repositoryFolders")
+        root.loadFolders()
+    }
   }
 
   Connections {
@@ -704,6 +715,7 @@ PanelKeyCatcher {
     readonly property bool unavailable: !!repo && repo.complete === false
     readonly property string meta: Model.repositoryMeta(repo, FoamyI18n.t, FoamyI18n.tn)
     readonly property string syncError: Model.syncErrorText(repo, FoamyI18n.t)
+    readonly property alias errorTooltip: errorTip
     readonly property color stateColor: !repo ? FoamyPalette.success : repo.complete === false || repo.syncError ? FoamyPalette.error : repo.dirtyCount > 0 ? FoamyPalette.warning : repo.behind > 0 ? FoamyPalette.info : FoamyPalette.success
     // The row under the cursor (its strongest fill): status text and marks
     // are measured there, so they keep one colour at rest and under the
@@ -808,7 +820,8 @@ PanelKeyCatcher {
               id: chip
               objectName: "githubLfsChip"
               visible: repoRow.trusted
-              x: FoamyStyle.gapSmall
+              anchors.left: parent.left
+              anchors.leftMargin: FoamyStyle.gapSmall
               width: chipText.implicitWidth + FoamyStyle.gap * 2
               height: chipText.implicitHeight + FoamyStyle.gapTiny * 2
               radius: FoamyStyle.pillRadius(height)
@@ -832,7 +845,8 @@ PanelKeyCatcher {
               id: lfsButton
               objectName: "githubLfsButton"
               visible: !repoRow.trusted
-              x: FoamyStyle.gapSmall
+              anchors.left: parent.left
+              anchors.leftMargin: FoamyStyle.gapSmall
               implicitHeight: FoamyStyle.iconSize + FoamyStyle.gapSmall * 2
               iconName: "info"
               iconSize: FoamyStyle.iconSize - 2
@@ -871,9 +885,18 @@ PanelKeyCatcher {
               id: errorHover
             }
             PanelToolTip {
+              id: errorTip
+              objectName: "githubRowErrorTip"
               visible: errorHover.hovered && errorText.truncated
-              text: repoRow.syncError
+              width: Math.min(implicitWidth, Style.space(320))
+              text: FoamyText.cap(repoRow.syncError, 3, 200)
               fontFamily: FoamyStyle.fontFamily
+              Binding {
+                target: errorTip.contentItem
+                property: "wrapMode"
+                value: Text.Wrap
+                when: errorTip.contentItem !== null
+              }
             }
           }
         }

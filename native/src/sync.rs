@@ -134,7 +134,8 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
             "Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.",
         ));
     };
-    let (overlay, files) = config::config_overlay(pin, &minimal)?;
+    let overlay = config::config_overlay(pin, &minimal)?;
+    let readonly = overlay.pin.read_only();
     let result = (|| {
         check_fetch_paths(pin, true)?;
         // The origin as Git will use it (the user's insteadOf applied): a
@@ -143,7 +144,7 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
         let asked = git::run_git(
             &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
                 .sandbox(true)
-                .pin(Some(&overlay)),
+                .pin(Some(&readonly)),
         )?;
         if !asked.success() {
             // Git failed or was killed before it said which origin it would
@@ -162,7 +163,7 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
             let configured = git::run_git(
                 &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
                     .sandbox(true)
-                    .pin(Some(&overlay)),
+                    .pin(Some(&readonly)),
             )?;
             if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
                 // Else the user's own core.sshCommand.
@@ -174,7 +175,7 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
                 .timeout(FETCH_TIMEOUT_SECONDS)
                 .config(&policy.fetch)
                 .env(&env)
-                .pin(Some(&overlay)),
+                .pin(Some(&overlay.pin)),
         )?;
         if completed.success() && pin::repository_identity(&repo.path) != pin.identity {
             return Ok(Some(Finished {
@@ -186,7 +187,7 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
         }
         Ok(Some(completed))
     })();
-    pin::remove_private_files(&files);
+    pin::remove_private_files(&overlay.files);
     result
 }
 
@@ -222,7 +223,12 @@ fn fetch_pinned(repo: &Repository, pin: Arc<Pin>, untrusted: bool) -> Json {
     } else {
         Policy::trusted(pin.clone())
     };
-    let remote = git::run_git(&policy.run(&repo.path, &[b"remote", b"get-url", b"origin"])).ok();
+    let readonly = pin.read_only();
+    let mut remote_run = policy.run(&repo.path, &[b"remote", b"get-url", b"origin"]);
+    if untrusted {
+        remote_run = remote_run.pin(Some(&readonly));
+    }
+    let remote = git::run_git(&remote_run).ok();
     if !remote.as_ref().is_some_and(Finished::success) {
         // Missing local configuration cannot be fixed by retrying a fetch.
         return failure(
@@ -456,12 +462,17 @@ pub fn repository_action(
     }
     if mode == "pull" && !before_head.is_empty() {
         let after_head = git::command_text(&repo.path, &[b"rev-parse", b"HEAD"]);
-        let range = [before_head.as_slice(), b"..", &after_head].concat();
-        let pulled = git::command_text(&repo.path, &[b"rev-list", b"--count", &range]);
-        commits = std::str::from_utf8(&pulled)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(0);
+        if !after_head.is_empty()
+            && before_head.iter().all(u8::is_ascii_hexdigit)
+            && after_head.iter().all(u8::is_ascii_hexdigit)
+        {
+            let range = [before_head.as_slice(), b"..", &after_head].concat();
+            let pulled = git::command_text(&repo.path, &[b"rev-list", b"--count", &range]);
+            commits = std::str::from_utf8(&pulled)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+        }
     }
     let verb = if mode == "push" { "Pushed" } else { "Pulled" };
     let noun = if commits == 1 { "commit" } else { "commits" };

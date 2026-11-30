@@ -175,13 +175,14 @@ pub fn config_entries(repo: &[u8], pin: Option<&Pin>) -> Result<Vec<Entry>> {
         output.extend_from_slice(chunk);
         Ok(())
     };
+    let readonly = pin.map(Pin::read_only);
     // Listing config runs nothing; the read flags only guard against future changes.
     let run = Run::new(
         repo,
         &[b"config", b"--show-scope", b"--includes", b"--list", b"-z"],
     )
     .sandbox(true)
-    .pin(pin);
+    .pin(readonly.as_ref());
     let finished = git::read_git(&run, &mut consume, Some(git::MAX_CAPTURE_BYTES * 4))?;
     if !finished.success() {
         return Err(Error::inspection(git::concise_error(
@@ -652,22 +653,34 @@ pub fn overlay_config(entries: &[Entry], fetch: bool) -> Vec<(Vec<u8>, Option<Ve
     minimal
 }
 
+pub struct Overlay {
+    pub pin: Pin,
+    pub files: Vec<Vec<u8>>,
+    pub absent: Vec<Vec<u8>>,
+}
+
 /// The pin with a read-only `minimal` config mounted over the repository's
 /// own config and an empty file over any config.worktree. Returns the
-/// overlay pin and the private files to remove afterwards.
-pub fn config_overlay(
-    pin: &Pin,
-    minimal: &[(Vec<u8>, Option<Vec<u8>>)],
-) -> Result<(Pin, Vec<Vec<u8>>)> {
+/// overlay pin, the private files to remove afterwards, and any config
+/// paths that did not exist when pinning (which a read-only directory bind
+/// cannot create a mountpoint for, and which must stay absent for the check).
+pub fn config_overlay(pin: &Pin, minimal: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<Overlay> {
     let root = pin::private_dir(&pin::cache_dir()?, b"overlay")?;
     let mut files = Vec::new();
+    let mut absent = Vec::new();
     let result = (|| {
         let config = pin::private_file(&root, "config-", &config_text(minimal))?;
         files.push(config.clone());
         let empty = pin::private_file(&root, "config-", b"")?;
         files.push(empty.clone());
         let (git_path, common_path) = (pin.git_path().to_vec(), pin.common_path().to_vec());
-        let mut extra = vec![("--ro-bind", config, paths::join(&common_path, b"config"))];
+        let repo_config = paths::join(&common_path, b"config");
+        let mut extra = Vec::new();
+        if pin.is_writable_git() || std::fs::symlink_metadata(paths::os(&repo_config)).is_ok() {
+            extra.push(("--ro-bind", config, repo_config));
+        } else {
+            absent.push(repo_config);
+        }
         let mut directories = vec![git_path.clone()];
         if common_path != git_path {
             directories.push(common_path);
@@ -676,12 +689,18 @@ pub fn config_overlay(
             let worktree_config = paths::join(&directory, b"config.worktree");
             if std::fs::symlink_metadata(paths::os(&worktree_config)).is_ok() {
                 extra.push(("--ro-bind", empty.clone(), worktree_config));
+            } else {
+                absent.push(worktree_config);
             }
         }
         Ok(pin.with_extra(extra))
     })();
     match result {
-        Ok(overlay) => Ok((overlay, files)),
+        Ok(overlay) => Ok(Overlay {
+            pin: overlay,
+            files,
+            absent,
+        }),
         Err(error) => {
             pin::remove_private_files(&files);
             Err(error)

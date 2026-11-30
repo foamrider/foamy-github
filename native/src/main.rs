@@ -88,8 +88,8 @@
 //! `git [-c core.fsmonitor=false -c core.untrackedCache=false -c
 //! core.hooksPath=/dev/null] -C <repo> …`: `config --show-scope --includes
 //! --list -z`, `symbolic-ref --quiet --short HEAD`, `for-each-ref
-//! --format=%(upstream:short) -- refs/heads/<b>`, `rev-parse --verify
-//! --short HEAD`, `rev-list --count --left-right <u>...HEAD`, `status
+//! --format=%(upstream)%00%(upstream:short) -- refs/heads/<b>`, `rev-parse
+//! --verify --short HEAD`, `rev-list --count --left-right <refs/…>...HEAD`, `status
 //! --porcelain=v1 -z --untracked-files=normal --ignore-submodules=dirty`,
 //! `ls-files --others --ignored --exclude-standard --directory -z`,
 //! `rev-parse --path-format=absolute --git-dir|--git-common-dir`, `remote
@@ -108,7 +108,8 @@
 //! - bubblewrap (`bwrap` from PATH, probed with `-- true`): `--ro-bind / /
 //!   --dev /dev --unshare-pid --proc /proc --unshare-ipc --unshare-uts
 //!   --die-with-parent`, the ssh_config.d copy, the pinned directories
-//!   (`--ro-bind-fd` worktree, `--bind-fd` Git dirs) and frozen files, `--`;
+//!   (`--ro-bind-fd` worktree, `--ro-bind-fd` Git dirs for untrusted reads and
+//!   `--bind-fd` for fetch and trusted checks) and frozen files, `--`;
 //! - Landlock (probed: `git --version` must run, `/bin/sh -c 'exit 0'` must
 //!   not): untrusted read commands may execute only Git and its ELF
 //!   interpreter. Inside bubblewrap this helper restricts itself and then

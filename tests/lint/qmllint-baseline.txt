@@ -58,5 +58,4 @@ Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | w
 Panel.qml: missing-property: Member "iconSlot" not found on type "QObject" | fixedWidth: button.vertical ? -1 : Math.max(Style.bar.iconSlot, statusRow.implicitWidth + Style.bar.iconSlot - Style.bar.iconCanvas)
 Panel.qml: missing-property: Member "iconSlot" not found on type "QObject" | fixedWidth: button.vertical ? -1 : Math.max(Style.bar.iconSlot, statusRow.implicitWidth + Style.bar.iconSlot - Style.bar.iconCanvas)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var repo = pullAllQueue[0]
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var step = root.pullAllResult
 Service.qml: import: Type Service not declared as singleton in qmldir but using pragma Singleton

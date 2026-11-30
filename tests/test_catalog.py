@@ -86,7 +86,7 @@ class RowErrorMessagesTest(HelperTest):
         "an unknown entry": "if name == 'status':\n  os.write(1, b'XY file\\0')\n  sys.exit(0)",
         "a long branch name": "if name == 'symbolic-ref':\n  print('b' * 5000)\n  sys.exit(0)",
         "invalid commit counts": (
-            "if name == 'for-each-ref':\n  print('origin/main')\n  sys.exit(0)\n"
+            "if name == 'for-each-ref':\n  os.write(1, b'refs/remotes/origin/main\\0origin/main\\n')\n  sys.exit(0)\n"
             "if name == 'rev-list':\n  print('many')\n  sys.exit(0)"
         ),
     }
@@ -126,7 +126,7 @@ class ActionMessagesTest(HelperTest):
         for mode, counts in (("push", "0\t1"), ("pull", "1\t0")):
             with self.subTest(mode=mode):
                 code = (
-                    "if name == 'for-each-ref':\n  print('origin/main')\n  sys.exit(0)\n"
+                    "if name == 'for-each-ref':\n  os.write(1, b'refs/remotes/origin/main\\0origin/main\\n')\n  sys.exit(0)\n"
                     f"if name == 'rev-list':\n  print({counts!r})\n  sys.exit(0)\n"
                     f"if name == {mode!r}:\n  sys.exit(1)"
                 )

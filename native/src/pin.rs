@@ -516,6 +516,9 @@ pub fn repository_identity(repo: &[u8]) -> String {
 pub struct Pin {
     /// (open directory, the path it is bound to); [0] is the worktree.
     binds: Vec<(Arc<OwnedFd>, Vec<u8>)>,
+    /// Whether the Git and common directories are bound writable (fetch and
+    /// trusted checks) or read-only (untrusted status, watch and identity).
+    writable_git: bool,
     pub identity: String,
     /// Further bwrap mounts (option, source, destination), after the directories.
     extra: Vec<(&'static str, Vec<u8>, Vec<u8>)>,
@@ -567,18 +570,28 @@ pub fn read_at(dir: &OwnedFd, name: &[u8], limit: usize) -> Result<Option<Vec<u8
 /// Opens the worktree and its Git directories once and freezes how Git
 /// finds them; `None` without bubblewrap (callers then fail closed).
 pub fn pin_repository(repo: &[u8]) -> Result<Option<Pin>> {
+    pin_with(repo, true)
+}
+
+/// Like [`pin_repository`], with the Git and common directories bound
+/// read-only (`--ro-bind-fd`) for untrusted read-only commands.
+pub fn pin_readonly(repo: &[u8]) -> Result<Option<Pin>> {
+    pin_with(repo, false)
+}
+
+fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     if bwrap().is_none() {
         return Ok(None);
     }
     let mut files: Vec<Vec<u8>> = Vec::new();
-    let result = pin_inner(repo, &mut files);
+    let result = pin_inner(repo, writable_git, &mut files);
     if result.is_err() {
         remove_private_files(&files);
     }
     result.map(Some)
 }
 
-fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
+fn pin_inner(repo: &[u8], writable_git: bool, files: &mut Vec<Vec<u8>>) -> Result<Pin> {
     let mut opened: Vec<(Arc<OwnedFd>, Vec<u8>)> = Vec::new();
     let mut extra = Vec::new();
     let worktree = Arc::new(open_directory_at(None, repo)?);
@@ -650,6 +663,7 @@ fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
     ];
     Ok(Pin {
         binds: opened,
+        writable_git,
         identity,
         extra,
         env,
@@ -667,6 +681,10 @@ impl Pin {
         &self.binds[self.binds.len() - 1].1
     }
 
+    pub fn is_writable_git(&self) -> bool {
+        self.writable_git
+    }
+
     /// The open Git and common directories (each once).
     pub fn git_fds(&self) -> Vec<&OwnedFd> {
         let mut seen: Vec<RawFd> = Vec::new();
@@ -682,8 +700,8 @@ impl Pin {
 
     /// Directory binds, ancestors first (a later bind of a parent would hide
     /// an earlier child, e.g. <common>/worktrees/<name> below <common>). The
-    /// worktree is bound read-only; the Git and common directories are the
-    /// only writable places in the namespace.
+    /// worktree is always bound read-only; the Git and common directories are
+    /// writable only when `writable_git` is set.
     pub fn mounts(&self) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
         mounts(
             &self
@@ -691,6 +709,7 @@ impl Pin {
                 .iter()
                 .map(|(fd, path)| (fd.as_raw_fd(), path.clone()))
                 .collect::<Vec<_>>(),
+            self.writable_git,
         )
     }
 
@@ -733,21 +752,38 @@ impl Pin {
         extra.extend(more);
         Pin {
             binds: self.binds.clone(),
+            writable_git: self.writable_git,
             identity: self.identity.clone(),
             extra,
             env: self.env.clone(),
             files: Vec::new(),
         }
     }
+
+    /// A view of this pin whose Git and common directories are also bound
+    /// read-only; owns no private files.
+    pub fn read_only(&self) -> Pin {
+        Pin {
+            binds: self.binds.clone(),
+            writable_git: false,
+            identity: self.identity.clone(),
+            extra: self.extra.clone(),
+            env: self.env.clone(),
+            files: Vec::new(),
+        }
+    }
 }
 
-fn mounts(binds: &[(RawFd, Vec<u8>)]) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
+fn mounts(
+    binds: &[(RawFd, Vec<u8>)],
+    writable_git: bool,
+) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
     let mut entries: Vec<(&'static str, RawFd, Vec<u8>)> = binds
         .iter()
         .enumerate()
         .map(|(index, (fd, path))| {
             (
-                if index == 0 {
+                if index == 0 || !writable_git {
                     "--ro-bind-fd"
                 } else {
                     "--bind-fd"
@@ -777,7 +813,7 @@ pub fn current_identity(path: &[u8]) -> String {
     if path.first() != Some(&b'/') {
         return String::new();
     }
-    match pin_repository(&paths::realpath(path)) {
+    match pin_readonly(&paths::realpath(path)) {
         Ok(Some(pin)) => pin.identity.clone(),
         _ => String::new(),
     }
@@ -788,20 +824,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mounts_are_ancestor_first() {
+    fn mounts_are_ancestor_first_and_respect_read_only_mode() {
         let binds = vec![
             (10, b"/r/wt".to_vec()),
             (11, b"/r/main/.git/worktrees/wt".to_vec()),
             (12, b"/r/main/.git".to_vec()),
         ];
-        let entries = mounts(&binds).unwrap();
+        let entries = mounts(&binds, true).unwrap();
         let order: Vec<&[u8]> = entries.iter().map(|entry| entry.2.as_slice()).collect();
         assert_eq!(
             order,
             [&b"/r/wt"[..], b"/r/main/.git", b"/r/main/.git/worktrees/wt"]
         );
         assert_eq!(entries[0].0, "--ro-bind-fd");
+        assert_eq!(entries[1].0, "--bind-fd");
         assert_eq!(entries[2].0, "--bind-fd");
+        let ro_entries = mounts(&binds, false).unwrap();
+        assert!(
+            ro_entries.iter().all(|entry| entry.0 == "--ro-bind-fd"),
+            "read-only pins must mount worktree, commondir and gitdir with --ro-bind-fd"
+        );
     }
 
     #[test]

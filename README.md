@@ -386,8 +386,9 @@ tests/validate.sh --fast   # no native tests, no offscreen runtime tests
 ```
 
 `tests/suite.sh` is this repository's part of it: the node tests and the
-unit suite (on both arches when this machine runs the other one), then,
-without `--ci` or `--fast`, every runtime test below. The individual commands:
+unit suite (and on the other architecture without `--fast`, when this machine
+can run it), then, without `--ci` or `--fast`, every runtime test below. The
+individual commands:
 
 The unit tests (Python, dev only) run the helper as a process: this machine's
 binary by default, another one with `FOAMY_HELPER` (the aarch64 build runs

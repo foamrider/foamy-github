@@ -498,6 +498,7 @@ impl Row {
 /// when this goes.
 pub struct Checked {
     pub policy: Policy,
+    pub absent: Vec<Vec<u8>>,
     _pin: Option<Arc<Pin>>,
     files: Vec<Vec<u8>>,
 }
@@ -512,6 +513,7 @@ impl Checked {
     pub fn trusted(pin: Arc<Pin>) -> Checked {
         Checked {
             policy: Policy::trusted(pin),
+            absent: Vec::new(),
             _pin: None,
             files: Vec::new(),
         }
@@ -524,7 +526,7 @@ impl Checked {
 /// is invisible to Git (Landlock stays on as a second layer). Without it:
 /// the snapshot overrides and Landlock alone (README: residual race).
 pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
-    let pin = match pin::pin_repository(repo) {
+    let pin = match pin::pin_readonly(repo) {
         Ok(pin) => pin,
         Err(error) => {
             let mut message = b"Could not open the repository: ".to_vec();
@@ -535,19 +537,20 @@ pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
     let Some(pin) = pin else {
         return Ok(Checked {
             policy: config::repository_policy(repo, None)?,
+            absent: Vec::new(),
             _pin: None,
             files: Vec::new(),
         });
     };
     let pin = Arc::new(pin);
     let mut policy = config::repository_policy(repo, Some(pin.clone()))?;
-    let (overlay, files) =
-        config::config_overlay(&pin, &config::overlay_config(&policy.snapshot, false))?;
-    policy.pin = Some(Arc::new(overlay));
+    let overlay = config::config_overlay(&pin, &config::overlay_config(&policy.snapshot, false))?;
+    policy.pin = Some(Arc::new(overlay.pin));
     Ok(Checked {
         policy,
+        absent: overlay.absent,
         _pin: Some(pin),
-        files,
+        files: overlay.files,
     })
 }
 
@@ -587,6 +590,27 @@ pub fn dirty_entries(repo: &[u8], policy: &Policy) -> Result<u64> {
     Ok(count)
 }
 
+/// A full Git refname (`refs/…`) safe to pass as `<upstream>...HEAD` to
+/// `git rev-list`: never an option (`-…`), never containing `..`, `@{`,
+/// spaces, control characters or revision operators. Non-UTF-8 bytes >= 0x80
+/// stay valid so arbitrary byte branch names round-trip.
+pub fn valid_upstream_ref(name: &[u8]) -> bool {
+    if !name.starts_with(b"refs/")
+        || name.len() <= 5
+        || name.len() > git::MAX_METADATA_BYTES
+        || name.ends_with(b"/")
+        || name.ends_with(b".")
+        || name.windows(2).any(|w| w == b".." || w == b"@{")
+        || name
+            .iter()
+            .any(|&b| b <= 0x20 || b == 0x7f || b"~^:?*[\\".contains(&b))
+    {
+        return false;
+    }
+    name.split(|&b| b == b'/')
+        .all(|part| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock"))
+}
+
 fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
     let path = &repo.path;
     row.identity = policy
@@ -598,30 +622,54 @@ fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
         &policy.run(path, &[b"symbolic-ref", b"--quiet", b"--short", b"HEAD"]),
         &[1],
     )?;
-    let upstream = if !branch.is_empty() {
+    let (upstream_ref, upstream) = if !branch.is_empty() {
         let reference = [b"refs/heads/".as_slice(), &branch].concat();
-        git::checked_text(
-            &policy.run(
-                path,
-                &[
-                    b"for-each-ref",
-                    b"--format=%(upstream:short)",
-                    b"--",
-                    &reference,
-                ],
+        let finished = git::run_git(&policy.run(
+            path,
+            &[
+                b"for-each-ref",
+                b"--format=%(upstream)%00%(upstream:short)",
+                b"--",
+                &reference,
+            ],
+        ))?;
+        if !finished.success() {
+            return Err(Error::inspection(git::concise_error(
+                Some(&finished),
+                "Could not inspect the repository. Open it in lazygit.",
+            )));
+        }
+        let raw = finished
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&finished.stdout);
+        match raw.iter().position(|&b| b == 0) {
+            Some(at) => (
+                git::metadata(raw[..at].to_vec())?,
+                git::metadata(raw[at + 1..].to_vec())?,
             ),
-            &[],
-        )?
+            None if raw.is_empty() => (Vec::new(), Vec::new()),
+            None => {
+                return Err(Error::inspection(
+                    "Could not inspect the repository. Open it in lazygit.",
+                ));
+            }
+        }
     } else {
         branch = git::checked_text(
             &policy.run(path, &[b"rev-parse", b"--verify", b"--short", b"HEAD"]),
             &[],
         )?;
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let (mut ahead, mut behind) = (0, 0);
-    if !upstream.is_empty() {
-        let range = [upstream.as_slice(), b"...HEAD"].concat();
+    if !upstream_ref.is_empty() || !upstream.is_empty() {
+        if !valid_upstream_ref(&upstream_ref) || upstream.is_empty() {
+            return Err(Error::inspection(
+                "Could not inspect the repository. Open it in lazygit.",
+            ));
+        }
+        let range = [upstream_ref.as_slice(), b"...HEAD"].concat();
         let counts = git::checked_text(
             &policy.run(path, &[b"rev-list", b"--count", b"--left-right", &range]),
             &[],
@@ -656,7 +704,19 @@ fn repository_row(repo: &Repository, pin: Option<Arc<Pin>>) -> Row {
             Some(pin) => Checked::trusted(pin),
             None => untrusted_status_policy(&repo.path)?,
         };
-        inspect(repo, &checked.policy, &mut row)
+        inspect(repo, &checked.policy, &mut row)?;
+        if checked
+            .absent
+            .iter()
+            .any(|path| std::fs::symlink_metadata(paths::os(path)).is_ok())
+        {
+            row.complete = false;
+            row.affected = true;
+            return Err(Error::inspection(
+                "The repository changed during the check. Try Refresh again.",
+            ));
+        }
+        Ok(())
     })();
     if let Err(error) = result {
         // Unknown must never become clean, nor hide this repository.
@@ -955,6 +1015,36 @@ mod tests {
         assert!(lfs_attribute(b"* filter=lfs"));
         assert!(!lfs_attribute(b"# filter=lfsish"));
         assert!(!lfs_attribute(b"*.txt xfilter=lfs"));
+    }
+
+    #[test]
+    fn upstream_ref_validation_blocks_options_and_ranges() {
+        assert!(valid_upstream_ref(b"refs/remotes/origin/main"));
+        assert!(valid_upstream_ref(b"refs/heads/up\xff"));
+        assert!(valid_upstream_ref(b"refs/heads/--output=/tmp/x"));
+        for bad in [
+            &b""[..],
+            b"--output=/tmp/x",
+            b"origin/main",
+            b"refs/",
+            b"refs/heads/a..b",
+            b"refs/heads/a@{0}",
+            b"refs/heads/a^2",
+            b"refs/heads/a~1",
+            b"refs/heads/a:b",
+            b"refs/heads/a b",
+            b"refs/heads/.hidden",
+            b"refs/heads/x.lock",
+            b"refs/heads//x",
+            b"refs/heads/x/",
+            b"refs/heads/x.",
+        ] {
+            assert!(
+                !valid_upstream_ref(bad),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]
