@@ -710,10 +710,9 @@ mod tests {
         // Untrusted repositories choose what `.gitattributes`, `.lfsconfig`,
         // the `.git` pointer and `commondir` are: a FIFO must not stop the
         // scan, and an endless file must not fill memory.
-        let dir = std::env::temp_dir().join(format!("foamy-github-read-{}", std::process::id()));
-        // A failed earlier run with the same pid leaves its directory.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let owned =
+            make_temp_dir(paths::bytes(&std::env::temp_dir()), "foamy-github-read-").unwrap();
+        let dir = paths::os(&owned).to_path_buf();
         std::fs::write(dir.join("file"), b"0123456789").unwrap();
         std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
         rustix::fs::mkfifoat(CWD, dir.join("fifo"), Mode::RUSR | Mode::WUSR).unwrap();

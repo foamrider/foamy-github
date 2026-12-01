@@ -14,7 +14,7 @@ How the lists are made:
 
 - `bin/aarch64/foamy-github-helper`: sha256 `898fa67e45bd67809562e20b913f7586e175108b09a2b48624b172c2bc3bb254`
 - `bin/x86_64/foamy-github-helper`: sha256 `732499f9d748deebd73d36a0c6c5f8f6cfa26f3ee9ed34bfac79304bcb09a269`
-- `native/native.pin`: source `993e67c6f8fb7052fc55bbe5150bdf318c6d9e4cf1207efaa7f8388913552259`, toolchain 1.99.1
+- `native/native.pin`: source `456c662116612f9af5affbdda9a5fdab13d96b8a29cfda8187b36af239ca6dd5`, toolchain 1.99.1
 
 ### Crates linked into `foamy-github-helper`
 
