@@ -213,8 +213,7 @@ mod tests {
 
     #[test]
     fn realpath_resolves_links_and_keeps_missing_tails() {
-        let dir =
-            std::env::temp_dir().join(format!("foamy-github-realpath-{}", std::process::id()));
+        let dir = crate::pin::test_directory("foamy-github-realpath-");
         std::fs::create_dir_all(dir.join("real/sub")).unwrap();
         std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
         std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();

@@ -711,7 +711,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found.len(), 1);
-        let dir = std::env::temp_dir().join(format!("foamy-github-walk-{}", std::process::id()));
+        let dir = crate::pin::test_directory("foamy-github-walk-");
         for index in 0..100 {
             std::fs::create_dir_all(dir.join(format!("d{index}"))).unwrap();
         }

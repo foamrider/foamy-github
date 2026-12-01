@@ -1003,7 +1003,7 @@ mod tests {
 
     #[test]
     fn scan_budget_stops_reading_at_the_limit() {
-        let dir = std::env::temp_dir().join(format!("foamy-github-budget-{}", std::process::id()));
+        let dir = crate::pin::test_directory("foamy-github-budget-");
         for index in 0..100 {
             std::fs::create_dir_all(dir.join(format!("d{index}"))).unwrap();
         }

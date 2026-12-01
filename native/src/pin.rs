@@ -227,6 +227,12 @@ fn ssh_config_mounts() -> Result<Vec<OsString>> {
     ])
 }
 
+#[cfg(test)]
+pub(crate) fn test_directory(prefix: &str) -> PathBuf {
+    let owned = make_temp_dir(paths::bytes(&std::env::temp_dir()), prefix).unwrap();
+    paths::os(&owned).to_path_buf()
+}
+
 /// `tempfile.mkdtemp(prefix=…, dir=…)`: a new 0700 directory.
 fn make_temp_dir(directory: &[u8], prefix: &str) -> Result<Vec<u8>> {
     for _ in 0..100 {
@@ -710,9 +716,7 @@ mod tests {
         // Untrusted repositories choose what `.gitattributes`, `.lfsconfig`,
         // the `.git` pointer and `commondir` are: a FIFO must not stop the
         // scan, and an endless file must not fill memory.
-        let owned =
-            make_temp_dir(paths::bytes(&std::env::temp_dir()), "foamy-github-read-").unwrap();
-        let dir = paths::os(&owned).to_path_buf();
+        let dir = test_directory("foamy-github-read-");
         std::fs::write(dir.join("file"), b"0123456789").unwrap();
         std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
         rustix::fs::mkfifoat(CWD, dir.join("fifo"), Mode::RUSR | Mode::WUSR).unwrap();
