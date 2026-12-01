@@ -67,7 +67,7 @@
 //! - Bad settings, the repository/scan/watch limits, an oversized cache or
 //!   summary: the message on stderr, exit 1, nothing on stdout.
 //! - SIGTERM/SIGINT/SIGHUP: every running Git process group is killed, the
-//!   `syncing` marker and the private copies (below) removed, exit 128 +
+//!   `syncing` marker removed, exit 128 +
 //!   signal; the failures a stop causes never reach `sync-state.json`. A
 //!   panic exits 101.
 //!
@@ -75,13 +75,10 @@
 //!
 //! `sync-state.json` (the last fetch, atomic, 0600; read with an 8 MiB and
 //! 256-failure limit), `syncing` (the pid of a running fetch/push/pull;
-//! stale markers are removed), `sync.lock` (`flock`, non-blocking),
-//! `pins/frozen-*` and `overlay/config-*` (0600 private copies mounted
-//! into the namespace, removed after each check and at a stop signal; a
-//! fetch removes at its start those older than an hour, time suspended not
-//! counted, which a killed or crashed helper left), and
+//! stale markers are removed), `sync.lock` (`flock`, non-blocking), and
 //! the ssh_config.d copy in `$XDG_RUNTIME_DIR/foamy-github-ssh/ssh_config.d-*`
-//! (removed at exit).
+//! (removed at exit). Frozen config and worktree pointers use anonymous
+//! descriptors for each bubblewrap command.
 //!
 //! # Child processes (the same tools and argv as the Python helper)
 //!

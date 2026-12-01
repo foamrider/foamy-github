@@ -60,7 +60,7 @@ Scenes, one shell, each step waiting on an event (a timeout fails the run):
   "unavailable" once the helper exits 127, which the panel then says;
   `status` answers the keys users' scripts read.
 
-Timed polling only (no live monitoring); temp HOME; no network. Requires
+The watcher scene enables live monitoring. Other scenes use timed polling. Temp HOME; no network. Requires
 ~/GitHub/Personal/foamy-kit (or FOAMY_KIT).
 
 Runs on Omarchy 4.5: the installed /usr/share/omarchy/shell, or the tree in
@@ -68,6 +68,7 @@ FOAMY_HOST_45."""
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -80,6 +81,8 @@ import hostenv  # noqa: E402
 import fake_nm  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
+from blackbox import PREFIX  # noqa: E402
+
 REPO = "/foamy-test/repo"
 # What the fake helper says when a push or a fetch fails (Git diagnostics,
 # which pass through the catalogs as they are). Their paths hold "{length}"
@@ -134,6 +137,22 @@ done
 [ -e "$state/fail127" ] && exit 127
 echo "start $sub $$ $trust" >> "$state/calls.log"
 trap 'echo "term $sub $$" >> "$state/calls.log"; exit 143' TERM
+if grep -qx deadline "$state/block"; then
+  case "$sub" in
+    push)
+      export PATH="$state/bin"
+      exec @NATIVE@ push "$state/repo" --folders-json "[{\"path\":\"$state/repo\",\"depth\":0}]"
+      ;;
+    status)
+      if flock -n "$state/child.lock" true; then
+        echo "released child $$" >> "$state/calls.log"
+      else
+        echo "live child $$" >> "$state/calls.log"
+      fi
+      ;;
+    fetch) trap 'echo "deadline TERM $$" >> "$state/calls.log"' TERM ;;
+  esac
+fi
 # Before the settings arrive the Service runs with no folders: never held.
 if [ "$sub" = "identity" ] || [ "$sub" = "pick-folder" ] || [ "$folders" != "[]" ]; then
   for ((i = 0; i < 600; i++)); do grep -qx "$sub" "$state/block" 2>/dev/null || break; sleep 0.05; done
@@ -141,7 +160,23 @@ fi
 case "$sub" in
   identity) echo "end identity $$" >> "$state/calls.log"; echo "1:2:3|1:2:3"; exit 0 ;;
   pick-folder) echo "end pick-folder $$" >> "$state/calls.log"; printf '{"ok":true,"path":"/foamy-picked"}\n'; exit 0 ;;
-  watch) printf '{"ok":true,"repoCount":0,"affectedCount":0,"repos":[]}\n'; exec cat > /dev/null ;;
+  watch)
+    if [ "$trust" = "[]" ]; then
+      printf '%s\n' '{"ok":true,"frame":"change-trust"}' '{"ok":true,"frame":"obsolete"}'
+    else
+      printf '%s\n' '{"ok":true,"frame":"current"}'
+      # Model output already in the pipe when the last bar unloads.
+      final_frame() {
+        printf '%s\n' '{"ok":true,"frame":"obsolete"}'
+        echo "retired watch $$" >> "$state/calls.log"
+      }
+      trap 'final_frame; exit 0' TERM
+      read -r -t 20 -n 1 || :
+      final_frame
+      exit 0
+    fi
+    exec cat > /dev/null
+    ;;
 esac
 echo "end $sub $$" >> "$state/calls.log"
 case "$sub" in
@@ -218,7 +253,11 @@ ShellRoot {
   property bool staleShown: false
   Connections {
     target: Plugin.Service
-    function onStatusChanged() { if (shell.staleTest && shell.staleTest()) shell.staleShown = true }
+    function onStatusChanged() {
+      if (shell.staleTest && shell.staleTest()) shell.staleShown = true
+      if (service.status.frame === "change-trust")
+        panel.settings = Object.assign(settingsWith(trustRepo), { inotifyEnabled: true })
+    }
   }
   function watchStale(test) { staleShown = false; staleTest = test }
   // Fetches started with no trusted repository.
@@ -360,6 +399,27 @@ ShellRoot {
         block([])
         next()
       })
+    }
+  ]
+
+  // Both frames arrive in one write. Applying the first changes trust
+  // before the parser delivers the second or runs the queued restart.
+  readonly property var watchSteps: [
+    function(next) {
+      newPanel([])
+      watchStale(function() { return service.status.frame === "obsolete" })
+      panel.settings = Object.assign(settingsWith([]), { inotifyEnabled: true })
+      until(function() { return service.monitoring && service.status.frame === "current" },
+        "watch: replacement runs with new trust", function() {
+          check(!staleShown, "watch: discarded buffered output after trust changed")
+          dropPanel()
+          until(function() { return !service.active && count("retired watch") === 1 },
+            "watch: retired process wrote its last frame", function() {
+              check(!staleShown && !service.monitoring, "watch: discarded output after unload")
+              watchStale(null)
+              next()
+            })
+        })
     }
   ]
 
@@ -1027,8 +1087,8 @@ ShellRoot {
       panel.identityTimeoutMs = 200
       service.statusTimeoutMs = 250
       service.syncTimeoutMs = 250
-      service.actionTimeoutMs = 250
-      block(["identity", "push", "fetch", "status"], function() {
+      service.actionTimeoutMs = 1000
+      block(["identity", "deadline", "fetch", "status"], function() {
         panel.setTrusted({ path: "/foamy-test/repo-d", identity: "1:2:3|1:2:3" }, true)
         until(function() { return panel.settingsError === "Repository changed; refresh and try again." },
           "resilience: wedged identityCheck times out", function() {
@@ -1156,7 +1216,7 @@ ShellRoot {
 RUNS = [
     (
         "",
-        "[].concat(unloadSteps, trustSteps, folderSteps, lfsSteps, chooserSteps, errorSteps, languageSteps,"
+        "[].concat(unloadSteps, watchSteps, trustSteps, folderSteps, lfsSteps, chooserSteps, errorSteps, languageSteps,"
         " footerSteps, inkSteps, resilienceSteps, ipcSteps)",
         # A dark theme with a dim red, for the warning line's and the ink
         # scene's contrast checks.
@@ -1176,7 +1236,22 @@ def lifecycle(host, label, steps, theme):
         (state / "block").write_text("")
         (state / "fail").write_text("")
         (state / "reply").write_text("")
-        helper = HELPER.replace("@STATE@", str(state)).replace("@REPO@", REPO)
+        # The real action helper starts this Git fixture in its owned process
+        # group. Its child holds the lock even if only the Git wrapper dies.
+        (state / "repo/.git").mkdir(parents=True)
+        (state / "bin").mkdir()
+        git = state / "bin/git"
+        git.write_text(
+            "#!/bin/bash\n"
+            '[ "$1" = --version ] && exit 0\n'
+            f'exec 8>"{state}/child.lock"\n'
+            "/usr/bin/flock 8\n"
+            "/usr/bin/sleep 5 &\n"
+            f'echo "owned child $!" >> "{state}/calls.log"\n'
+            "wait\n"
+        )
+        git.chmod(0o700)
+        helper = HELPER.replace("@STATE@", str(state)).replace("@REPO@", REPO).replace("@NATIVE@", shlex.join(PREFIX))
         helper = helper.replace("@PUSH_FAILURE@", PUSH_FAILURE).replace("@FETCH_FAILURE@", FETCH_FAILURE)
         plugin = hostenv.fake_helper_plugin(PLUGIN, work / "plugin", "foamy-github-helper", helper)
         shell = SHELL.replace("@STATE@", str(state)).replace("@REPO@", REPO)
@@ -1194,6 +1269,23 @@ def lifecycle(host, label, steps, theme):
         finally:
             run.stop()
         run.ok = "FOAMY DONE" in run.log and not run.failures()
+        if "watchSteps" in steps:
+            calls = (state / "calls.log").read_text().splitlines()
+            if sum(line.startswith("start watch ") for line in calls) != 2:
+                run.ok = False
+                print("expected one watcher and one replacement after the trust change")
+        if "resilienceSteps" in steps:
+            calls = (state / "calls.log").read_text().splitlines()
+            if (
+                not any(line.startswith("owned child ") for line in calls)
+                or not any(line.startswith("released child ") for line in calls)
+                or any(line.startswith("live child ") for line in calls)
+            ):
+                run.ok = False
+                print("the timed-out action must start its Git descendant and release it before refresh")
+            if not any(line.startswith("deadline TERM ") for line in calls):
+                run.ok = False
+                print("the wedged fetch must receive TERM before escalation")
         if run.host_commands():
             run.ok = False
             print("host commands ran:", *run.host_commands(), sep="\n  ")

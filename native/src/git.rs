@@ -125,7 +125,6 @@ fn terminate(signum: i32) -> ! {
         cleanup();
     }
     pin::remove_ssh_copies();
-    pin::remove_all_private_files();
     // Worker threads may still be inside Git calls; exit without waiting.
     // SAFETY: _exit ends the process immediately.
     unsafe { libc::_exit(128 + signum) }
@@ -228,8 +227,9 @@ fn build(run: &Run<'_>) -> Result<Command> {
     let landlock = if run.sandbox { pin::exec_only() } else { None };
     let mut argv: Vec<OsString> = Vec::new();
     let mut inherit: Vec<RawFd> = Vec::new();
+    let mut data_files = Vec::new();
     if let Some(pin) = run.pin {
-        argv.extend(pin.prefix()?);
+        argv.extend(pin.prefix(&mut data_files)?);
         inherit.extend(pin.fds());
     }
     let mut restrict_here = None;
@@ -285,6 +285,9 @@ fn build(run: &Run<'_>) -> Result<Command> {
         command.pre_exec(move || {
             rustix::process::setsid()?;
             rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+            for file in &data_files {
+                rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+            }
             for &fd in &fds {
                 // SAFETY: the fds are open in the parent until the spawn returns.
                 let fd = BorrowedFd::borrow_raw(fd);

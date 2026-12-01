@@ -1174,6 +1174,75 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], env)""",
         self.assertEqual(self.identity("relative/path"), "")
 
     @needs_bwrap
+    def test_status_overlay_uses_the_open_git_directory(self):
+        directory = self.path / ".git"
+
+        def move():
+            directory.rename(self.root / "held")
+            directory.mkdir()
+            (directory / "config.worktree").touch()
+
+        self.on_git(move)
+        row = self.status_row()
+        self.assertTrue(row["complete"], row["error"])
+
+    @needs_bwrap
+    def test_status_rechecks_absence_in_the_open_directory(self):
+        directory = self.path / ".git"
+        held = self.root / "held"
+
+        def move():
+            directory.rename(held)
+            shutil.copytree(held, directory, symlinks=True)
+            (held / "config.worktree").touch()
+
+        self.git_hook(lambda argv: move() if subcommand(argv)[:1] == [b"status"] else None)
+        row = self.status_row()
+        self.assertFalse(row["complete"], "accepted a newly created config in the pinned directory")
+        self.assertIn("repository changed", row["error"])
+
+    @needs_bwrap
+    def test_watch_plan_rejects_a_new_worktree_config(self):
+        def at_last_git(argv):
+            if subcommand(argv) == [b"rev-parse", b"--path-format=absolute", b"--git-common-dir"]:
+                (self.path / ".git/config.worktree").touch()
+
+        self.git_hook(at_last_git)
+        watch = self.watch([{"path": str(self.path), "depth": 0}])
+        self.assertEqual(watch.close(), 1, "published a watch plan after its config changed")
+        self.assertIn(b"repository changed", watch.stderr)
+
+    @needs_bwrap
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses directory permissions")
+    def test_absence_lookup_errors_are_reported(self):
+        directory = self.path / ".git"
+        mode = directory.stat().st_mode
+        # The last Git command succeeds, then its wrapper makes the directory
+        # unsearchable before the helper can accept that command's result.
+        self.fake(
+            "bwrap",
+            f'''/usr/bin/bwrap "$@" || exit $?
+case " $* " in
+  *" status --porcelain"*|*" rev-parse --path-format=absolute --git-common-dir ") chmod 0 "{directory}" ;;
+esac''',
+        )
+        for operation in ("status", "watch"):
+            with self.subTest(operation=operation):
+                try:
+                    if operation == "status":
+                        row = self.status_row()
+                        self.assertFalse(row["complete"])
+                        error = row["error"]
+                    else:
+                        watch = self.watch([{"path": str(self.path), "depth": 0}])
+                        self.assertEqual(watch.close(), 1)
+                        error = watch.stderr.decode()
+                    self.assertIn("Permission denied", error)
+                    self.assertIn("config.worktree", error)
+                finally:
+                    directory.chmod(mode)
+
+    @needs_bwrap
     def test_config_edited_mid_check_is_invisible_to_status(self):
         # Codex security: the Landlock allowlist includes Git's ELF loader, so a
         # filter added mid-check as `ld-linux … /usr/bin/<payload>` might run.
@@ -1694,134 +1763,54 @@ class LifecycleTest(HelperTest):
         self.assertFalse(marker.exists())
 
     @needs_bwrap
-    def test_a_stop_signal_removes_the_private_config_copies(self):
-        # A check in flight holds private copies in the cache: a frozen config
-        # and, for a linked worktree, its frozen .git pointer and commondir.
-        # Their owners remove them after the check, which a stop signal ends.
-        #
-        # What this proves: a stop signal while each command's copies exist
-        # ends the helper with 128 + signal, and no copy is left. What it
-        # cannot force: the signal is handled on its own thread, which kills
-        # Git, removes the copies and ends the process, and the killed Git
-        # also ends the main thread's work. The guard at the end of main
-        # (git::wait_if_terminating) matters only when the main thread
-        # returns first. Here the signal's thread nearly always wins, so the
-        # test passes in most runs without the guard; parallel runs (32 at a
-        # time, the aarch64 helper under qemu) showed the other order, 2 of
-        # 160 failed without it. The helper has no hold that would let a test
-        # force the order: main.rs's contract allows no test-only variables,
-        # because such an input would ship in the binary.
+    def test_stopped_checks_leave_no_named_private_copies(self):
         main = self.init_repo(self.root / "main")
         self.git("remote", "add", "origin", "git://127.0.0.1:1/repo", cwd=main)
         worktree = self.root / "wt"
         self.git("worktree", "add", "-q", str(worktree), "-b", "side", cwd=main)
-        cache = self.root / "cache/foamy-github"
-
-        def copies():
-            return sorted(
-                f"{folder}/{path.name}"
-                for folder in ("overlay", "pins")
-                if (cache / folder).is_dir()
-                for path in (cache / folder).iterdir()
-            )
-
-        stop = {}
         started = threading.Event()
 
         def at_git(argv):
-            if subcommand(argv)[:1] == [stop["at"]]:
-                started.wait(10)
-                stop["held"] = copies()
-                stop["helper"].send_signal(signal.SIGTERM)
+            if subcommand(argv)[:1] == [at] and started.wait(10):
+                helper.send_signal(signum)
 
         self.git_hook(at_git)
-        # Each command stops at a Git process that runs while its copies exist.
-        for name, at in (("status", b"symbolic-ref"), ("fetch", b"ls-remote"), ("watch", b"ls-files")):
-            with self.subTest(command=name):
+        for operation, at, signum in (
+            ("status", b"symbolic-ref", signal.SIGKILL),
+            ("status", b"symbolic-ref", signal.SIGTERM),
+            ("watch", b"ls-files", signal.SIGTERM),
+            ("fetch", b"ls-remote", signal.SIGTERM),
+        ):
+            with self.subTest(operation=operation, at=at, signum=signum):
                 started.clear()
-                stop.clear()
-                stop["at"] = at
-                before = copies()  # each row reports only its own
-                helper = subprocess.Popen(
-                    command(name, *self.options([{"path": str(worktree), "depth": 0}])),
+                with subprocess.Popen(
+                    command(operation, *self.options([{"path": str(worktree), "depth": 0}])),
                     env=self.env,
-                    stdin=subprocess.PIPE,  # the watcher runs until its stdin ends
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                )
-                stop["helper"] = helper
-                started.set()
-                try:
-                    self.assertEqual(helper.wait(60), 128 + signal.SIGTERM)
-                finally:
-                    helper.stdin.close()
-                held = [entry for entry in stop.get("held", []) if entry not in before]
-                self.assertEqual(
-                    [sum(entry.startswith(folder) for entry in held) for folder in ("overlay/", "pins/")],
-                    [2, 2],
-                    f"the copies of the check in flight: {held}",
-                )
-                self.assertEqual(copies(), before, "private copies outlived the helper")
+                ) as helper:
+                    started.set()
+                    expected = -signal.SIGKILL if signum == signal.SIGKILL else 128 + signal.SIGTERM
+                    self.assertEqual(helper.wait(30), expected)
+                cache = self.root / "cache/foamy-github"
+                for folder in ("pins", "overlay"):
+                    self.assertEqual(list((cache / folder).glob("*")), [], "private copies outlived their owner")
 
-    @needs_bwrap
-    def test_a_fetch_removes_the_old_copies_that_a_killed_helper_left(self):
-        # A helper killed with SIGKILL (or one that crashed) never removes the
-        # private copies of the check it was running. The next fetch removes
-        # those older than an hour of running time; it keeps younger ones,
-        # which a check that runs now may still use, and any other file.
-        main = self.init_repo(self.root / "main")
-        self.git("remote", "add", "origin", "git://127.0.0.1:1/repo", cwd=main)
-        worktree = self.root / "wt"
-        self.git("worktree", "add", "-q", str(worktree), "-b", "side", cwd=main)
+    def test_fetch_preserves_old_cache_files_including_an_open_copy(self):
         cache = self.root / "cache/foamy-github"
-
-        def copies():
-            return {
-                path
-                for folder in ("overlay", "pins")
-                if (cache / folder).is_dir()
-                for path in (cache / folder).iterdir()
-            }
-
-        kill = {}
-        started = threading.Event()
-
-        def at_git(argv):
-            # The status check's copies exist from before this command on.
-            if subcommand(argv)[:1] == [b"symbolic-ref"]:
-                started.wait(10)
-                kill["helper"].kill()
-
-        self.git_hook(at_git)
-
-        def killed_check():
-            before = copies()
-            started.clear()
-            kill["helper"] = subprocess.Popen(
-                command("status", *self.options([{"path": str(worktree), "depth": 0}])),
-                env=self.env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            started.set()
-            self.assertEqual(kill["helper"].wait(60), -signal.SIGKILL)
-            left = copies() - before
-            self.assertEqual({path.parent.name for path in left}, {"overlay", "pins"}, left)
-            return left
-
-        old, young = killed_check(), killed_check()
-        other = cache / "overlay/notes"
-        other.write_text("not a copy\n")
-        # Time the machine was suspended since boot is no running time.
-        asleep = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
-        now = time.time()
-        for path in (*old, other):
-            os.utime(path, (now - 3600 - asleep - 60,) * 2)
-        for path in young:
-            os.utime(path, (now - 3600 + 60,) * 2)
-        code, payload = self.fetch([])
-        self.assertEqual(code, 0, payload)
-        self.assertEqual(copies(), {*young, other}, "the copies older than an hour go, and only those")
+        backup = cache / "overlay/config-backup"
+        copy = cache / "pins/frozen-abcdefgh"
+        for path in (backup, copy):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"edited contents")
+            os.utime(path, (1, 1))
+        with copy.open("rb"):
+            code, result = self.fetch([])
+            self.assertEqual(code, 0, result)
+            for path in (backup, copy):
+                self.assertTrue(path.exists(), f"fetch removed {path.name}")
+                self.assertEqual(path.read_bytes(), b"edited contents")
 
     @needs_bwrap
     def test_a_stopped_fetch_keeps_the_previous_result(self):

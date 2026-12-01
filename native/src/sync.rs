@@ -134,61 +134,57 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
             "Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.",
         ));
     };
-    let overlay = config::config_overlay(pin, &minimal)?;
-    let readonly = overlay.pin.read_only();
-    let result = (|| {
-        check_fetch_paths(pin, true)?;
-        // The origin as Git will use it (the user's insteadOf applied): a
-        // local path or file:// would read another repository on this
-        // machine, chosen by the repository, so only trusted ones fetch those.
-        let asked = git::run_git(
-            &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
+    let overlay = pin.with_config(config::config_text(&minimal))?;
+    let readonly = overlay.read_only();
+    check_fetch_paths(pin, true)?;
+    // The origin as Git will use it (the user's insteadOf applied): a
+    // local path or file:// would read another repository on this
+    // machine, chosen by the repository, so only trusted ones fetch those.
+    let asked = git::run_git(
+        &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
+            .sandbox(true)
+            .pin(Some(&readonly)),
+    )?;
+    if !asked.success() {
+        // Git failed or was killed before it said which origin it would
+        // use: that is no local origin, and trust would not help.
+        return Err(Error::Inspection(git::concise_error(
+            Some(&asked),
+            "Could not read the origin remote. Check it in lazygit, then refresh.",
+        )));
+    }
+    let effective = pystr::strip_bytes(&asked.stdout);
+    if effective.is_empty() || config::is_local_url(&effective) {
+        return Err(Error::inspection(LOCAL_ORIGIN));
+    }
+    let mut env = policy.fetch_env.clone();
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        let configured = git::run_git(
+            &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
                 .sandbox(true)
                 .pin(Some(&readonly)),
         )?;
-        if !asked.success() {
-            // Git failed or was killed before it said which origin it would
-            // use: that is no local origin, and trust would not help.
-            return Err(Error::Inspection(git::concise_error(
-                Some(&asked),
-                "Could not read the origin remote. Check it in lazygit, then refresh.",
-            )));
+        if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
+            // Else the user's own core.sshCommand.
+            env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
         }
-        let effective = pystr::strip_bytes(&asked.stdout);
-        if effective.is_empty() || config::is_local_url(&effective) {
-            return Err(Error::inspection(LOCAL_ORIGIN));
-        }
-        let mut env = policy.fetch_env.clone();
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-            let configured = git::run_git(
-                &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
-                    .sandbox(true)
-                    .pin(Some(&readonly)),
-            )?;
-            if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
-                // Else the user's own core.sshCommand.
-                env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
-            }
-        }
-        let completed = git::run_git(
-            &Run::new(&repo.path, &fetch_args(policy))
-                .timeout(FETCH_TIMEOUT_SECONDS)
-                .config(&policy.fetch)
-                .env(&env)
-                .pin(Some(&overlay.pin)),
-        )?;
-        if completed.success() && pin::repository_identity(&repo.path) != pin.identity {
-            return Ok(Some(Finished {
-                code: 1,
-                stdout: Vec::new(),
-                stderr: b"error: the repository was moved or replaced during the fetch; try again"
-                    .to_vec(),
-            }));
-        }
-        Ok(Some(completed))
-    })();
-    pin::remove_private_files(&overlay.files);
-    result
+    }
+    let completed = git::run_git(
+        &Run::new(&repo.path, &fetch_args(policy))
+            .timeout(FETCH_TIMEOUT_SECONDS)
+            .config(&policy.fetch)
+            .env(&env)
+            .pin(Some(&overlay)),
+    )?;
+    if completed.success() && pin::repository_identity(&repo.path) != pin.identity {
+        return Ok(Some(Finished {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"error: the repository was moved or replaced during the fetch; try again"
+                .to_vec(),
+        }));
+    }
+    Ok(Some(completed))
 }
 
 /// Fetches one repository; any failure becomes this repository's result.
@@ -346,8 +342,6 @@ pub fn synchronize(folders: &[Folder], trust: &Trust) -> Result<Obj> {
     };
     write_marker()?;
     let _marker = Marker;
-    // The copies of helpers that never reached their cleanup.
-    pin::remove_leftover_private_files();
     let repositories = status::collect_repositories(folders)?;
     let now = now();
     let previous = status::read_sync_state()?;

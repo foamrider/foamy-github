@@ -493,39 +493,12 @@ impl Row {
     }
 }
 
-/// A policy and what must outlive it: the pin its overlay was derived
-/// from (its private copies stay mounted) and the overlay's files, removed
-/// when this goes.
-pub struct Checked {
-    pub policy: Policy,
-    pub absent: Vec<Vec<u8>>,
-    _pin: Option<Arc<Pin>>,
-    files: Vec<Vec<u8>>,
-}
-
-impl Drop for Checked {
-    fn drop(&mut self) {
-        pin::remove_private_files(&self.files);
-    }
-}
-
-impl Checked {
-    pub fn trusted(pin: Arc<Pin>) -> Checked {
-        Checked {
-            policy: Policy::trusted(pin),
-            absent: Vec::new(),
-            _pin: None,
-            files: Vec::new(),
-        }
-    }
-}
-
 /// Policy for untrusted inspection. With bubblewrap: pin first, snapshot
 /// through the pin, and run every command in the read-only namespace with
 /// a frozen minimal config, so a mid-check edit to the repository's config
 /// is invisible to Git (Landlock stays on as a second layer). Without it:
 /// the snapshot overrides and Landlock alone (README: residual race).
-pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
+pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
     let pin = match pin::pin_readonly(repo) {
         Ok(pin) => pin,
         Err(error) => {
@@ -535,23 +508,13 @@ pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
         }
     };
     let Some(pin) = pin else {
-        return Ok(Checked {
-            policy: config::repository_policy(repo, None)?,
-            absent: Vec::new(),
-            _pin: None,
-            files: Vec::new(),
-        });
+        return config::repository_policy(repo, None);
     };
     let pin = Arc::new(pin);
     let mut policy = config::repository_policy(repo, Some(pin.clone()))?;
-    let overlay = config::config_overlay(&pin, &config::overlay_config(&policy.snapshot, false))?;
-    policy.pin = Some(Arc::new(overlay.pin));
-    Ok(Checked {
-        policy,
-        absent: overlay.absent,
-        _pin: Some(pin),
-        files: overlay.files,
-    })
+    let minimal = config::overlay_config(&policy.snapshot, false);
+    policy.pin = Some(Arc::new(pin.with_config(config::config_text(&minimal))?));
+    Ok(policy)
 }
 
 /// `dirty_entries`: porcelain v1 entries (a rename's second path is no entry).
@@ -685,6 +648,9 @@ fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
         ahead = numbers[1].parse::<u64>().map_err(|_| invalid())?;
     }
     let dirty_count = dirty_entries(path, policy)?;
+    if let Some(pin) = &policy.pin {
+        pin.verify_absent()?;
+    }
     row.branch = branch;
     row.upstream = upstream;
     row.ahead = ahead;
@@ -700,23 +666,11 @@ fn repository_row(repo: &Repository, pin: Option<Arc<Pin>>) -> Row {
     let mut row = Row::new(repo);
     row.trusted = pin.is_some();
     let result = (|| {
-        let checked = match pin {
-            Some(pin) => Checked::trusted(pin),
+        let policy = match pin {
+            Some(pin) => Policy::trusted(pin),
             None => untrusted_status_policy(&repo.path)?,
         };
-        inspect(repo, &checked.policy, &mut row)?;
-        if checked
-            .absent
-            .iter()
-            .any(|path| std::fs::symlink_metadata(paths::os(path)).is_ok())
-        {
-            row.complete = false;
-            row.affected = true;
-            return Err(Error::inspection(
-                "The repository changed during the check. Try Refresh again.",
-            ));
-        }
-        Ok(())
+        inspect(repo, &policy, &mut row)
     })();
     if let Err(error) = result {
         // Unknown must never become clean, nor hide this repository.

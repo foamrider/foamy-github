@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::json::Json;
 use crate::paths;
-use crate::status::{self, Checked, Folder, Repository, Row, ScanBudget, Trust};
+use crate::status::{self, Folder, Repository, Row, ScanBudget, Trust};
 
 pub const MAX_WATCHES: usize = 8192;
 pub const MAX_WATCH_LINKS: usize = 32768;
@@ -168,15 +168,19 @@ pub fn repository_directories(repo: &Repository, trust: &Trust) -> Result<BTreeS
     // Couldn't pin (moved, deleted, broken .git pointer): plan hardened,
     // like an untrusted repository, and keep watching the rest.
     let pin = status::trusted_pin(&repo.path, trust).ok().flatten();
-    let checked = match pin {
-        Some(pin) => Checked::trusted(std::sync::Arc::new(pin)),
+    let policy = match pin {
+        Some(pin) => crate::config::Policy::trusted(std::sync::Arc::new(pin)),
         None => match status::untrusted_status_policy(&repo.path) {
-            Ok(checked) => checked,
+            Ok(policy) => policy,
             Err(error) if error.is_inspection() => return Ok(BTreeSet::new()),
             Err(error) => return Err(error),
         },
     };
-    plan(&repo.path, &checked.policy)
+    let directories = plan(&repo.path, &policy)?;
+    if let Some(pin) = &policy.pin {
+        pin.verify_absent()?;
+    }
+    Ok(directories)
 }
 
 fn plan(root: &[u8], policy: &crate::config::Policy) -> Result<BTreeSet<Vec<u8>>> {

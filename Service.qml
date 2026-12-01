@@ -1,4 +1,5 @@
 pragma Singleton
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -67,7 +68,7 @@ Item {
   readonly property string lastError: (status.ok === false ? String(status.error || "") : "") || operationError || (watchError ? root.tr(watchError) + (watchDetail ? " " + Model.watchDetailText(watchDetail, root.tr) : "") : "") || (totals.unavailableRepos > 0 ? "Some repository checks are incomplete. Open the affected repository in lazygit, then refresh." : "")
   property bool monitoring: false
   property bool watchRestartRequested: false
-  property string watchedFolders: ""
+  property Watcher watchProcess: null
   // Watcher retry backoff: 30 s doubling to 30 min; reset after a stable run.
   property int watchRetryMs: Model.WATCH_RETRY_MIN_MS
   property double watchStartedAt: 0
@@ -179,11 +180,11 @@ Item {
     watchRestartRequested = false
     pullAllQueue = []
     pullAllResult = null
-    watchProcess.runId = 0
+    if (watchProcess)
+      watchProcess.retire()
     statusProcess.runId = 0
     syncProcess.runId = 0
     repositoryActionProcess.runId = 0
-    watchProcess.running = false
     statusProcess.running = false
     syncProcess.running = false
     repositoryActionProcess.running = false
@@ -216,10 +217,11 @@ Item {
     if (resetBackoff)
       root.watchRetryMs = Model.WATCH_RETRY_MIN_MS
     root.monitoring = false
-    if (watchProcess.running) {
+    watchRetry.stop()
+    if (watchProcess) {
       root.watchRestartRequested = true
       watchRefreshDeadline.stop()
-      watchProcess.running = false
+      watchProcess.retire()
       return
     }
     root.watchRestartRequested = false
@@ -229,23 +231,26 @@ Item {
       root.refresh()
       return
     }
-    var id = ++root.nextRunId
-    root.watchedFolders = root.folderArguments
-    watchProcess.runId = id
-    watchProcess.command = root.helperCommand(["watch"].concat(root.helperArguments()))
+    root.watchProcess = watchFactory.createObject(root, {
+      runId: ++root.nextRunId,
+      folders: root.folderArguments,
+      trust: root.trustArguments,
+      command: root.helperCommand(["watch"].concat(root.helperArguments()))
+    })
+    var watcher = root.watchProcess
     root.watchStartedAt = Date.now()
     root.watchStderr = ""
     root.refreshing = true
     watchRefreshDeadline.restart()
-    watchProcess.running = true
-    if (!watchProcess.running && watchProcess.runId === id)
-      root.finishWatch(id, -1, "Filesystem watcher exited")
+    watcher.running = true
+    if (!watcher.running)
+      root.finishWatch(watcher, -1)
   }
 
   function refresh() {
     if (!root.active || root.helperUnavailable)
       return
-    if (root.inotifyEnabled && root.monitoring && watchProcess.running) {
+    if (root.inotifyEnabled && root.monitoring && watchProcess && watchProcess.running) {
       root.refreshing = true
       watchRefreshDeadline.restart()
       watchProcess.write("refresh\n")
@@ -434,7 +439,7 @@ Item {
     id: watchRetry
     interval: Model.WATCH_RETRY_MIN_MS
     repeat: false
-    onTriggered: if (root.active && root.inotifyEnabled && !watchProcess.running)
+    onTriggered: if (root.active && root.inotifyEnabled && !root.watchProcess)
       root.restartWatcher(false)
   }
 
@@ -442,32 +447,28 @@ Item {
     id: watchRefreshDeadline
     interval: Math.max(1, root.statusTimeoutMs)
     repeat: false
-    onTriggered: {
-      var id = watchProcess.runId
-      if (id === 0)
-        return
-      if (watchProcess.running) {
-        watchProcess.signal(9)
-        watchProcess.running = false
-      }
-      root.finishWatch(id, -1, "Git inspection timed out. Open the repository in lazygit and retry.")
-    }
+    onTriggered: if (root.watchProcess)
+      root.watchProcess.expire()
   }
 
-  function finishWatch(id, exitCode, fallbackDetail) {
-    if (id === 0 || id !== watchProcess.runId)
+  function resumeWatcher() {
+    if (root.watchRestartRequested && !root.watchProcess)
+      root.restartWatcher()
+  }
+
+  function finishWatch(watcher, exitCode) {
+    if (watcher !== root.watchProcess)
       return
+    var fallbackDetail = watcher.timedOut ? "Git inspection timed out. Open the repository in lazygit and retry." : "Filesystem watcher exited"
     var ran = Date.now() - root.watchStartedAt
     var retry = Model.watchRetry(root.watchRetryMs, ran)
-    watchProcess.runId = 0
+    root.watchProcess = null
+    watcher.destroy()
     watchRefreshDeadline.stop()
     root.monitoring = false
     root.refreshing = false
     if (root.watchRestartRequested) {
-      if (!watchProcess.running)
-        Qt.callLater(function () {
-          root.restartWatcher()
-        })
+      Qt.callLater(root.resumeWatcher)
       return
     }
     if (!root.active)
@@ -485,18 +486,59 @@ Item {
     root.retryScheduledFetch()
   }
 
-  Process {
-    id: watchProcess
+  // Let the native SIGTERM handler stop the Git groups it owns. Keep the
+  // job busy through its exit. A wedged helper gets one bounded grace period.
+  component HelperProcess: Process {
+    id: job
     property int runId: 0
+    property bool timedOut: false
+    property Timer grace: Timer {
+      interval: 1000
+      onTriggered: if (job.running && job.timedOut)
+        job.signal(9)
+    }
+    onRunIdChanged: {
+      grace.stop()
+      timedOut = false
+    }
+    function expire() {
+      if (!running || runId === 0 || timedOut)
+        return
+      timedOut = true
+      grace.restart()
+      job.signal(15)
+    }
+  }
+
+  Component {
+    id: watchFactory
+    Watcher {}
+  }
+
+  component Watcher: HelperProcess {
+    id: watcher
+    property string folders
+    property string trust
+    property bool retired: false
     stdinEnabled: true
+    function retire() {
+      retired = true
+      running = false
+    }
+    function acceptsOutput() {
+      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && trust === root.trustArguments
+    }
     stdout: SplitParser {
       onRead: function (line) {
-        if (!root.inotifyEnabled || root.watchRestartRequested || root.watchedFolders !== root.folderArguments)
+        if (!watcher.acceptsOutput())
           return
         if (!root.applyStatus(line)) {
-          watchProcess.running = false
+          watcher.retire()
           return
         }
+        // Applying status emits signals that can unload or change settings.
+        if (!watcher.acceptsOutput())
+          return
         watchRefreshDeadline.stop()
         root.monitoring = true
         root.watchFailed = false
@@ -504,27 +546,18 @@ Item {
         root.retryScheduledFetch()
       }
     }
-    // Chunks as they arrive (no split), so only watchStderrLimit is ever kept.
     stderr: SplitParser {
       splitMarker: ""
       onRead: function (data) {
-        if (root.watchStderr.length < root.watchStderrLimit)
+        if (watcher.acceptsOutput() && root.watchStderr.length < root.watchStderrLimit)
           root.watchStderr += String(data).slice(0, root.watchStderrLimit - root.watchStderr.length)
       }
     }
     onExited: function (exitCode) {
-      root.finishWatch(watchProcess.runId, exitCode, "Filesystem watcher exited")
+      root.finishWatch(watcher, exitCode)
     }
-    onRunningChanged: {
-      if (running)
-        return
-      if (watchProcess.runId !== 0)
-        root.finishWatch(watchProcess.runId, -1, "Filesystem watcher exited")
-      if (root.watchRestartRequested && root.active && !root.helperUnavailable)
-        Qt.callLater(function () {
-          root.restartWatcher()
-        })
-    }
+    onRunningChanged: if (!running)
+      root.finishWatch(watcher, -1)
   }
 
   Timer {
@@ -562,21 +595,17 @@ Item {
     id: statusDeadline
     interval: Math.max(1, root.statusTimeoutMs)
     repeat: false
-    onTriggered: {
-      var id = statusProcess.runId
-      if (id === 0)
-        return
-      if (statusProcess.running) {
-        statusProcess.signal(9)
-        statusProcess.running = false
-      }
-      root.finishStatus(id, -1, "", "Git inspection timed out. Open the repository in lazygit and retry.")
-    }
+    onTriggered: statusProcess.expire()
   }
 
   function finishStatus(id, exitCode, stdoutText, stderrText) {
     if (id === 0 || id !== statusProcess.runId)
       return
+    if (statusProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git inspection timed out. Open the repository in lazygit and retry."
+    }
     statusProcess.runId = 0
     statusDeadline.stop()
     root.refreshing = false
@@ -600,9 +629,8 @@ Item {
     root.retryScheduledFetch()
   }
 
-  Process {
+  HelperProcess {
     id: statusProcess
-    property int runId: 0
     stdout: StdioCollector {
       id: statusOutput
       waitForEnd: true
@@ -630,21 +658,17 @@ Item {
     id: syncDeadline
     interval: Math.max(1, root.syncTimeoutMs)
     repeat: false
-    onTriggered: {
-      var id = syncProcess.runId
-      if (id === 0)
-        return
-      if (syncProcess.running) {
-        syncProcess.signal(9)
-        syncProcess.running = false
-      }
-      root.finishSync(id, -1, "", "Git operation timed out. Check the repository in lazygit before retrying.")
-    }
+    onTriggered: syncProcess.expire()
   }
 
   function finishSync(id, exitCode, stdoutText, stderrText) {
     if (id === 0 || id !== syncProcess.runId)
       return
+    if (syncProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git operation timed out. Check the repository in lazygit before retrying."
+    }
     syncProcess.runId = 0
     syncDeadline.stop()
     root.syncing = false
@@ -695,9 +719,8 @@ Item {
     root.refresh()
   }
 
-  Process {
+  HelperProcess {
     id: syncProcess
-    property int runId: 0
     stdout: StdioCollector {
       id: syncOutput
       waitForEnd: true
@@ -722,21 +745,17 @@ Item {
     id: actionDeadline
     interval: Math.max(1, root.actionTimeoutMs)
     repeat: false
-    onTriggered: {
-      var id = repositoryActionProcess.runId
-      if (id === 0)
-        return
-      if (repositoryActionProcess.running) {
-        repositoryActionProcess.signal(9)
-        repositoryActionProcess.running = false
-      }
-      root.finishRepositoryAction(id, -1, "", "Git operation timed out. Check the repository in lazygit before retrying.")
-    }
+    onTriggered: repositoryActionProcess.expire()
   }
 
   function finishRepositoryAction(id, exitCode, stdoutText, stderrText) {
     if (id === 0 || id !== repositoryActionProcess.runId)
       return
+    if (repositoryActionProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git operation timed out. Check the repository in lazygit before retrying."
+    }
     repositoryActionProcess.runId = 0
     actionDeadline.stop()
     root.repositoryActionRunning = false
@@ -792,9 +811,8 @@ Item {
     root.retryScheduledFetch()
   }
 
-  Process {
+  HelperProcess {
     id: repositoryActionProcess
-    property int runId: 0
     stdout: StdioCollector {
       id: repositoryActionOutput
       waitForEnd: true

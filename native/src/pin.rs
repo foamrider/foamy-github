@@ -10,13 +10,12 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use foamy_helper::sandbox::{Bwrap, ExecOnly};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, StatxFlags};
@@ -68,150 +67,6 @@ fn random_suffix() -> Vec<u8> {
         .iter()
         .map(|b| LETTERS[*b as usize % LETTERS.len()])
         .collect()
-}
-
-/// The private files ([`private_file`]) that exist now, so that a stop
-/// signal can remove them ([`remove_all_private_files`]); `None` from then
-/// on. A file is created and recorded, and removed and forgotten, under
-/// this lock, so none can slip past the signal's cleanup.
-static PRIVATE_FILES: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(Some(Vec::new()));
-
-fn private_files() -> std::sync::MutexGuard<'static, Option<Vec<Vec<u8>>>> {
-    PRIVATE_FILES.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// Removes private files made by [`private_file`].
-pub fn remove_private_files(files: &[Vec<u8>]) {
-    let mut recorded = private_files();
-    for name in files {
-        let _ = std::fs::remove_file(paths::os(name));
-        if let Some(recorded) = recorded.as_mut() {
-            recorded.retain(|path| path != name);
-        }
-    }
-}
-
-/// Removes every private file that exists now and refuses new ones (a stop
-/// signal ends the process without running the owners' drops).
-pub fn remove_all_private_files() {
-    let files = private_files().take().unwrap_or_default();
-    for name in files {
-        let _ = std::fs::remove_file(paths::os(&name));
-    }
-}
-
-/// How old a private copy must be before a fetch removes it as left over:
-/// one hour of running time. A copy lives only while the check that made
-/// it runs. A fetch's pin lives longest: two 8 s lookups, then three
-/// attempts of up to 46 s (8 + 8 + 30 s) with 2 s and 5 s between them,
-/// under three minutes; a status check or a watch plan takes under a
-/// minute. The hour leaves a wide margin for a slow or loaded machine.
-const LEFTOVER_AGE: Duration = Duration::from_secs(3600);
-
-/// Removes the private copies (`overlay/config-*`, `pins/frozen-*`) that a
-/// helper left when it never reached its cleanup: killed with SIGKILL,
-/// crashed or panicked, or an older build. Only regular files older than
-/// [`LEFTOVER_AGE`] go, never through a link, so a check that runs now, in
-/// this or another helper, keeps its copies. Run at the start of a fetch,
-/// under sync.lock. Best effort, like the removals after each check: a
-/// copy that can't be removed now is tried again at the next fetch.
-pub fn remove_leftover_private_files() {
-    // A copy's age by the wall clock, less all the time the machine was
-    // suspended since it booted: Git's deadlines run on the monotonic
-    // clock, which stops while the machine is suspended, so a check that
-    // ran when it was suspended can still run after the resume. Without
-    // these clocks no age is certain, and nothing is removed.
-    let Some(asleep) = suspended_since_boot() else {
-        return;
-    };
-    let Ok(cache) = cache_dir() else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    for (folder, prefix) in [(&b"overlay"[..], &b"config-"[..]), (b"pins", b"frozen-")] {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let path = paths::join(&cache, folder);
-        let Ok(directory) = rustix::fs::open(paths::os(&path), flags, Mode::empty()) else {
-            continue;
-        };
-        let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                break;
-            };
-            let name = entry.file_name();
-            if !name.to_bytes().starts_with(prefix) {
-                continue;
-            }
-            let wanted = StatxFlags::TYPE | StatxFlags::MTIME;
-            let Ok(stat) = rustix::fs::statx(&directory, name, AtFlags::SYMLINK_NOFOLLOW, wanted)
-            else {
-                continue;
-            };
-            if stat.stx_mask & wanted.bits() != wanted.bits()
-                || FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile
-            {
-                continue;
-            }
-            let written = std::time::UNIX_EPOCH
-                + Duration::new(stat.stx_mtime.tv_sec.max(0) as u64, stat.stx_mtime.tv_nsec);
-            let age = now.duration_since(written).unwrap_or_default();
-            if age.saturating_sub(asleep) > LEFTOVER_AGE {
-                let _ = rustix::fs::unlinkat(&directory, name, AtFlags::empty());
-            }
-        }
-    }
-}
-
-/// How long the machine has been suspended since it booted: the time that
-/// CLOCK_BOOTTIME counts and CLOCK_MONOTONIC does not.
-fn suspended_since_boot() -> Option<Duration> {
-    let read = |clock| {
-        // SAFETY: an all-zero timespec is valid, and clock_gettime only
-        // writes the one it is given.
-        unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            (libc::clock_gettime(clock, &mut time) == 0)
-                .then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
-        }
-    };
-    Some(read(libc::CLOCK_BOOTTIME)?.saturating_sub(read(libc::CLOCK_MONOTONIC)?))
-}
-
-/// `tempfile.mkstemp(prefix=…, dir=…)` with `data` written: 0600, `O_EXCL`.
-/// The caller removes it with [`remove_private_files`].
-pub fn private_file(directory: &[u8], prefix: &str, data: &[u8]) -> Result<Vec<u8>> {
-    let mut recorded = private_files();
-    let Some(recorded) = recorded.as_mut() else {
-        return Err(Error::inspection("Stopping."));
-    };
-    for _ in 0..100 {
-        let path = [directory, b"/", prefix.as_bytes(), &random_suffix()].concat();
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(paths::os(&path))
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(data) {
-                    let _ = std::fs::remove_file(paths::os(&path));
-                    return Err(Error::os(error, Some(&path)));
-                }
-                recorded.push(path.clone());
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(Error::os(error, Some(&path))),
-        }
-    }
-    Err(Error::os(
-        std::io::Error::from_raw_os_error(libc::EEXIST),
-        Some(directory),
-    ))
 }
 
 // ---- sandboxes ----------------------------------------------------------------------
@@ -513,6 +368,7 @@ pub fn repository_identity(repo: &[u8]) -> String {
 // ---- pins ----------------------------------------------------------------------------
 
 /// A repository's directories, opened once (see the module doc).
+#[derive(Clone)]
 pub struct Pin {
     /// (open directory, the path it is bound to); [0] is the worktree.
     binds: Vec<(Arc<OwnedFd>, Vec<u8>)>,
@@ -520,18 +376,12 @@ pub struct Pin {
     /// trusted checks) or read-only (untrusted status, watch and identity).
     writable_git: bool,
     pub identity: String,
-    /// Further bwrap mounts (option, source, destination), after the directories.
-    extra: Vec<(&'static str, Vec<u8>, Vec<u8>)>,
+    /// Frozen file contents and mount destinations, after the directory binds.
+    extra: Vec<(Arc<[u8]>, Vec<u8>)>,
+    /// Entries without mountpoints: directory index in binds and basename.
+    absent: Vec<(usize, &'static [u8])>,
     /// GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE: Git never rediscovers.
     env: Vec<(&'static str, Vec<u8>)>,
-    /// Private copies removed when this pin goes.
-    files: Vec<Vec<u8>>,
-}
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        remove_private_files(&self.files);
-    }
 }
 
 fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
@@ -583,15 +433,6 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     if bwrap().is_none() {
         return Ok(None);
     }
-    let mut files: Vec<Vec<u8>> = Vec::new();
-    let result = pin_inner(repo, writable_git, &mut files);
-    if result.is_err() {
-        remove_private_files(&files);
-    }
-    result.map(Some)
-}
-
-fn pin_inner(repo: &[u8], writable_git: bool, files: &mut Vec<Vec<u8>>) -> Result<Pin> {
     let mut opened: Vec<(Arc<OwnedFd>, Vec<u8>)> = Vec::new();
     let mut extra = Vec::new();
     let worktree = Arc::new(open_directory_at(None, repo)?);
@@ -613,17 +454,7 @@ fn pin_inner(repo: &[u8], writable_git: bool, files: &mut Vec<Vec<u8>>) -> Resul
                 &pystr::strip_bytes(rest),
             )));
             let fd = open_directory_at(None, &git_path)?;
-            let cache = cache_dir()?;
-            files.push(private_file(
-                &private_dir(&cache, b"pins")?,
-                "frozen-",
-                &pointer,
-            )?);
-            extra.push((
-                "--ro-bind",
-                files.last().cloned().unwrap_or_default(),
-                paths::join(repo, b".git"),
-            ));
+            extra.push((Arc::from(pointer), paths::join(repo, b".git")));
             (fd, git_path)
         }
         Err(error) => return Err(error),
@@ -638,17 +469,7 @@ fn pin_inner(repo: &[u8], writable_git: bool, files: &mut Vec<Vec<u8>>) -> Resul
         )));
         let common = Arc::new(open_directory_at(None, &common_path)?);
         opened.push((common, common_path.clone()));
-        let cache = cache_dir()?;
-        files.push(private_file(
-            &private_dir(&cache, b"pins")?,
-            "frozen-",
-            &commondir,
-        )?);
-        extra.push((
-            "--ro-bind",
-            files.last().cloned().unwrap_or_default(),
-            paths::join(&git_path, b"commondir"),
-        ));
+        extra.push((Arc::from(commondir), paths::join(&git_path, b"commondir")));
     }
     let identity = combined_identity(
         opened
@@ -661,28 +482,63 @@ fn pin_inner(repo: &[u8], writable_git: bool, files: &mut Vec<Vec<u8>>) -> Resul
         ("GIT_COMMON_DIR", common_path),
         ("GIT_WORK_TREE", repo.to_vec()),
     ];
-    Ok(Pin {
+    Ok(Some(Pin {
         binds: opened,
         writable_git,
         identity,
         extra,
         env,
-        files: std::mem::take(files),
-    })
+        absent: Vec::new(),
+    }))
 }
 
 impl Pin {
-    /// The Git directory's and the common directory's bound paths.
-    pub fn git_path(&self) -> &[u8] {
-        &self.binds[1].1
+    /// Overlay config in the exact directories bwrap will mount. A writable
+    /// common directory allows bwrap to create the main config mountpoint.
+    pub fn with_config(&self, data: Vec<u8>) -> Result<Pin> {
+        let mut overlay = self.clone();
+        let common = self.binds.len() - 1;
+        overlay.config_mount(common, b"config", data.into(), self.writable_git)?;
+        for index in 1..self.binds.len() {
+            overlay.config_mount(index, b"config.worktree", Arc::from([]), false)?;
+        }
+        Ok(overlay)
     }
 
-    pub fn common_path(&self) -> &[u8] {
-        &self.binds[self.binds.len() - 1].1
+    fn config_mount(
+        &mut self,
+        index: usize,
+        name: &'static [u8],
+        data: Arc<[u8]>,
+        create: bool,
+    ) -> Result<()> {
+        if self.entry_exists(index, name)? || create {
+            self.extra
+                .push((data, paths::join(&self.binds[index].1, name)));
+        } else {
+            self.absent.push((index, name));
+        }
+        Ok(())
     }
 
-    pub fn is_writable_git(&self) -> bool {
-        self.writable_git
+    fn entry_exists(&self, index: usize, name: &[u8]) -> Result<bool> {
+        let (dir, path) = &self.binds[index];
+        match rustix::fs::statat(dir, paths::os(name), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(errno) => Err(Error::os(errno, Some(&paths::join(path, name)))),
+        }
+    }
+
+    pub fn verify_absent(&self) -> Result<()> {
+        for &(index, name) in &self.absent {
+            if self.entry_exists(index, name)? {
+                return Err(Error::inspection(
+                    "The repository changed during the check. Try Refresh again.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The open Git and common directories (each once).
@@ -714,7 +570,8 @@ impl Pin {
     }
 
     /// `bwrap <namespace> <ssh copy> <binds> <files> --`.
-    pub fn prefix(&self) -> Result<Vec<OsString>> {
+    pub fn prefix(&self, data_files: &mut Vec<File>) -> Result<Vec<OsString>> {
+        self.verify_absent()?;
         let bwrap = bwrap().ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
         let mut argv = bwrap.argv::<[&str; 0], &str>([]);
         argv.extend(ssh_config_mounts()?);
@@ -723,10 +580,21 @@ impl Pin {
             argv.push(fd.to_string().into());
             argv.push(OsString::from_vec(path));
         }
-        for (option, source, destination) in &self.extra {
-            argv.push((*option).into());
-            argv.push(OsString::from_vec(source.clone()));
-            argv.push(OsString::from_vec(destination.clone()));
+        // Each bwrap consumes its own descriptor from offset zero. The kernel
+        // releases it at close, including on SIGKILL and failed launches.
+        for (data, destination) in &self.extra {
+            let fd = rustix::fs::memfd_create("foamy-git", rustix::fs::MemfdFlags::CLOEXEC)?;
+            let mut file = File::from(fd);
+            file.write_all(data).at(destination)?;
+            file.rewind().at(destination)?;
+            argv.extend([
+                "--perms".into(),
+                "0600".into(),
+                "--ro-bind-data".into(),
+                file.as_raw_fd().to_string().into(),
+                OsString::from_vec(destination.clone()),
+            ]);
+            data_files.push(file);
         }
         argv.push("--".into());
         Ok(argv)
@@ -746,30 +614,11 @@ impl Pin {
             .collect()
     }
 
-    /// This pin with more read-only file mounts; the copy owns no files.
-    pub fn with_extra(&self, more: Vec<(&'static str, Vec<u8>, Vec<u8>)>) -> Pin {
-        let mut extra = self.extra.clone();
-        extra.extend(more);
-        Pin {
-            binds: self.binds.clone(),
-            writable_git: self.writable_git,
-            identity: self.identity.clone(),
-            extra,
-            env: self.env.clone(),
-            files: Vec::new(),
-        }
-    }
-
-    /// A view of this pin whose Git and common directories are also bound
-    /// read-only; owns no private files.
+    /// A view of this pin whose Git and common directories are also read-only.
     pub fn read_only(&self) -> Pin {
         Pin {
-            binds: self.binds.clone(),
             writable_git: false,
-            identity: self.identity.clone(),
-            extra: self.extra.clone(),
-            env: self.env.clone(),
-            files: Vec::new(),
+            ..self.clone()
         }
     }
 }
