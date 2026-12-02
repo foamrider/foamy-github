@@ -134,56 +134,57 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
             "Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.",
         ));
     };
-    let (overlay, files) = config::config_overlay(pin, &minimal)?;
-    let result = (|| {
-        check_fetch_paths(pin, true)?;
-        // The origin as Git will use it (the user's insteadOf applied): a
-        // local path or file:// would read another repository on this
-        // machine, chosen by the repository, so only trusted ones fetch those.
-        let asked = git::run_git(
-            &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
+    let overlay = pin.with_config(config::config_text(&minimal))?;
+    let readonly = overlay.read_only();
+    check_fetch_paths(pin, true)?;
+    // The origin as Git will use it (the user's insteadOf applied): a
+    // local path or file:// would read another repository on this
+    // machine, chosen by the repository, so only trusted ones fetch those.
+    let asked = git::run_git(
+        &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
+            .sandbox(true)
+            .pin(Some(&readonly)),
+    )?;
+    if !asked.success() {
+        // Git failed or was killed before it said which origin it would
+        // use: that is no local origin, and trust would not help.
+        return Err(Error::Inspection(git::concise_error(
+            Some(&asked),
+            "Could not read the origin remote. Check it in lazygit, then refresh.",
+        )));
+    }
+    let effective = pystr::strip_bytes(&asked.stdout);
+    if effective.is_empty() || config::is_local_url(&effective) {
+        return Err(Error::inspection(LOCAL_ORIGIN));
+    }
+    let mut env = policy.fetch_env.clone();
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        let configured = git::run_git(
+            &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
                 .sandbox(true)
-                .pin(Some(&overlay)),
+                .pin(Some(&readonly)),
         )?;
-        let effective = if asked.success() {
-            pystr::strip_bytes(&asked.stdout)
-        } else {
-            Vec::new()
-        };
-        if effective.is_empty() || config::is_local_url(&effective) {
-            return Err(Error::inspection(LOCAL_ORIGIN));
+        if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
+            // Else the user's own core.sshCommand.
+            env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
         }
-        let mut env = policy.fetch_env.clone();
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-            let configured = git::run_git(
-                &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
-                    .sandbox(true)
-                    .pin(Some(&overlay)),
-            )?;
-            if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
-                // Else the user's own core.sshCommand.
-                env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
-            }
-        }
-        let completed = git::run_git(
-            &Run::new(&repo.path, &fetch_args(policy))
-                .timeout(FETCH_TIMEOUT_SECONDS)
-                .config(&policy.fetch)
-                .env(&env)
-                .pin(Some(&overlay)),
-        )?;
-        if completed.success() && pin::repository_identity(&repo.path) != pin.identity {
-            return Ok(Some(Finished {
-                code: 1,
-                stdout: Vec::new(),
-                stderr: b"error: the repository was moved or replaced during the fetch; try again"
-                    .to_vec(),
-            }));
-        }
-        Ok(Some(completed))
-    })();
-    config::remove_files(&files);
-    result
+    }
+    let completed = git::run_git(
+        &Run::new(&repo.path, &fetch_args(policy))
+            .timeout(FETCH_TIMEOUT_SECONDS)
+            .config(&policy.fetch)
+            .env(&env)
+            .pin(Some(&overlay)),
+    )?;
+    if completed.success() && pin::repository_identity(&repo.path) != pin.identity {
+        return Ok(Some(Finished {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"error: the repository was moved or replaced during the fetch; try again"
+                .to_vec(),
+        }));
+    }
+    Ok(Some(completed))
 }
 
 /// Fetches one repository; any failure becomes this repository's result.
@@ -218,7 +219,12 @@ fn fetch_pinned(repo: &Repository, pin: Arc<Pin>, untrusted: bool) -> Json {
     } else {
         Policy::trusted(pin.clone())
     };
-    let remote = git::run_git(&policy.run(&repo.path, &[b"remote", b"get-url", b"origin"])).ok();
+    let readonly = pin.read_only();
+    let mut remote_run = policy.run(&repo.path, &[b"remote", b"get-url", b"origin"]);
+    if untrusted {
+        remote_run = remote_run.pin(Some(&readonly));
+    }
+    let remote = git::run_git(&remote_run).ok();
     if !remote.as_ref().is_some_and(Finished::success) {
         // Missing local configuration cannot be fixed by retrying a fetch.
         return failure(
@@ -340,6 +346,9 @@ pub fn synchronize(folders: &[Folder], trust: &Trust) -> Result<Obj> {
     let now = now();
     let previous = status::read_sync_state()?;
     let results = status::parallel(&repositories, |repo| fetch_repository(repo, trust));
+    // A stop signal kills Git before the process exits, so the fetches it
+    // cut short fail at once; such failures must not replace the cache.
+    git::wait_if_terminating();
     let failures: Vec<Json> = results
         .into_iter()
         .filter(|result| !matches!(result, Json::Obj(object) if object.get("ok") == Some(&Json::Bool(true))))
@@ -394,36 +403,36 @@ pub fn repository_action(
     let _marker = Marker;
     let row = status::repository_status(&repo, trust, None);
     let label = &repo.label;
-    let said = |suffix: &str| [label.as_slice(), suffix.as_bytes()].concat();
+    // A text that names the repository: in English, and as its catalog key
+    // with the label, which the panel shows in its own language.
+    let said = |suffix: &str, ok: bool| {
+        message([label.as_slice(), suffix.as_bytes()].concat(), ok)
+            .with("key", format!("%1{suffix}"))
+            .with("values", vec![Json::from(label.clone())])
+    };
     if !row.complete {
         return Ok(message(row.error, false));
     }
     if row.upstream.is_empty() {
-        return Ok(message(said(" has no upstream branch"), false));
+        return Ok(said(" has no upstream branch", false));
     }
     let (arguments, mut commits): (Vec<&[u8]>, u64) = if mode == "push" {
         if row.ahead == 0 {
-            return Ok(message(said(" has nothing to push"), true));
+            return Ok(said(" has nothing to push", true));
         }
         if row.behind > 0 {
-            return Ok(message(
-                said(" has remote changes; pull or rebase first"),
-                false,
-            ));
+            return Ok(said(" has remote changes; pull or rebase first", false));
         }
         (vec![b"push"], row.ahead)
     } else {
         if row.dirty_count > 0 {
-            return Ok(message(
-                said(" has local changes; open lazygit before pulling"),
+            return Ok(said(
+                " has local changes; open lazygit before pulling",
                 false,
             ));
         }
         if row.ahead > 0 && row.behind > 0 {
-            return Ok(message(
-                said(" has diverged; open lazygit to resolve it"),
-                false,
-            ));
+            return Ok(said(" has diverged; open lazygit to resolve it", false));
         }
         (vec![b"pull", b"--ff-only"], 0)
     };
@@ -447,12 +456,17 @@ pub fn repository_action(
     }
     if mode == "pull" && !before_head.is_empty() {
         let after_head = git::command_text(&repo.path, &[b"rev-parse", b"HEAD"]);
-        let range = [before_head.as_slice(), b"..", &after_head].concat();
-        let pulled = git::command_text(&repo.path, &[b"rev-list", b"--count", &range]);
-        commits = std::str::from_utf8(&pulled)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(0);
+        if !after_head.is_empty()
+            && before_head.iter().all(u8::is_ascii_hexdigit)
+            && after_head.iter().all(u8::is_ascii_hexdigit)
+        {
+            let range = [before_head.as_slice(), b"..", &after_head].concat();
+            let pulled = git::command_text(&repo.path, &[b"rev-list", b"--count", &range]);
+            commits = std::str::from_utf8(&pulled)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+        }
     }
     let verb = if mode == "push" { "Pushed" } else { "Pulled" };
     let noun = if commits == 1 { "commit" } else { "commits" };
@@ -464,5 +478,11 @@ pub fn repository_action(
     Ok(Obj::new()
         .with("ok", true)
         .with("operation", mode)
-        .with("message", text))
+        .with("message", text)
+        .with("key", format!("{verb} %1 commits for %2"))
+        .with(
+            "values",
+            vec![Json::from(commits), Json::from(label.clone())],
+        )
+        .with("count", commits))
 }

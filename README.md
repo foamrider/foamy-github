@@ -27,8 +27,8 @@ omarchy plugin add https://github.com/foamrider/foamy-github.git --enable
 4. A repository's arrows push or pull; the terminal button (or Enter) opens it in lazygit.
 5. **Pull all** (the arrow onto a line left of the cog, or `p`) pulls every repository a row's
    pull arrow would: behind, with no local changes and nothing to push. It shows only when
-   there is something to pull. They are pulled one at a time; the title shows the count pulled
-   and anything that failed.
+   there is something to pull. They are pulled one at a time; the title shows the count pulled,
+   and the warning line under it anything that failed, until the next push, pull or fetch.
 
 The popup lists repositories that need attention: ahead, behind, changed, or
 whose last fetch failed. A failed fetch is shown on the repository's row, in
@@ -386,25 +386,25 @@ tests/validate.sh --fast   # no native tests, no offscreen runtime tests
 ```
 
 `tests/suite.sh` is this repository's part of it: the node tests and the
-unit suite (on both arches when this machine runs the other one), then,
-without `--ci` or `--fast`, every runtime test below. The individual commands:
+unit suite (and on the other architecture without `--fast`, when this machine
+can run it), then, without `--ci` or `--fast`, every runtime test below. The
+individual commands:
 
 The unit tests (Python, dev only) run the helper as a process: this machine's
 binary by default, another one with `FOAMY_HELPER` (the aarch64 build runs
 through qemu binfmt; qemu-user has no Landlock, so those checks skip).
 
 ```sh
-node --test tests/model.test.js tests/preferences.test.js && node tests/i18n.test.cjs
+node --test tests/model.test.js tests/preferences.test.js
 python3 -m unittest discover -s tests -p 'test_*.py'
 FOAMY_HELPER='["bin/aarch64/foamy-github-helper"]' python3 -m unittest discover -s tests -p 'test_*.py'
 bash tests/stress.sh                               # the unit suite, 40 runs, 4 at a time
 bash tests/kit-check.sh
 python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language switching (the kit's catalog check)
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
-python3 tests/runtime-pullall.py                   # Pull all over local Git repositories
-python3 tests/runtime-watcher.py                   # a failing watcher's stderr: fake helper, bounded
-python3 tests/runtime-stale-status.py              # a status check overtaken by a trust change is redone
-python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust edits and IPC refresh (fake helper, fake NetworkManager)
+python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step (also in Norwegian), and opening lazygit
+python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
+python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
 python3 tests/runtime-stored.py                    # an invalid folder or trust list in shell.json is named and kept
 ~/GitHub/Personal/foamy-kit/preview/render.py .
 ```

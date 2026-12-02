@@ -3,12 +3,12 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
-import qs.Commons as Commons
 import qs.Ui
 import "kit"
 import "Model.js" as Model
 import "Preferences.js" as Schema
 import "kit/FoamyPrefs.js" as Prefs
+import "kit/FoamyText.js" as FoamyText
 
 // The popup body: header, repository list (one keyboard/pointer cursor) and
 // the settings page. Data comes from `service` (the Service singleton, or a
@@ -18,6 +18,8 @@ PanelKeyCatcher {
 
   property QtObject service: null
   property var settings: ({})
+  // The Panel's FoamyPrefsQueue, which the interval dropdowns save through.
+  property FoamyPrefsQueue queue: null
   property bool opened: true
   property bool editingSettings: false
   property bool saving: false
@@ -47,6 +49,10 @@ PanelKeyCatcher {
   readonly property var sync: service ? service.sync : Model.defaultStatus().sync
   readonly property bool busy: !!service && service.busy
   readonly property bool hasFailures: sync.failures.length > 0
+  // What status colours on the hero band are measured on: an opaque bound
+  // of its strongest tint, the wash's start under the full glow
+  // (FoamyHeroBand paints the glow over the wash).
+  readonly property color bandSurface: Qt.tint(FoamyPalette.bandFill, FoamyPalette.bandGlow)
   // Cursor stops: each row, then its "LFS" button when the repository uses
   // Git LFS and is untrusted, then (note open, trust available) its "Trust
   // this repository" button; then Settings (header) and Refresh (footer),
@@ -113,15 +119,17 @@ PanelKeyCatcher {
   onMoveRequested: function (dx, dy) {
     cursor.move(dy !== 0 ? dy : dx)
   }
-  onActivateRequested: root.activate(cursor.index)
+  onActivateRequested: root.activate(cursor.index, true)
   onCloseRequested: root.closeRequestedByView()
   onTabRequested: function (direction) {
     root.switchPanelRequested(direction)
   }
-  onTextKey: function (text) {
+  onTextKey: function (text, modifiers) {
+    if (!cursor.plain(modifiers))
+      return
     if (text === "s" || text === "S")
       root.settingsRequested()
-    else if ((text === "r" || text === "R") && !root.busy)
+    else if ((text === "r" || text === "R") && root.service && !root.busy)
       root.service.fetch()
     else if (text === "p" || text === "P")
       root.pullAll()
@@ -130,15 +138,18 @@ PanelKeyCatcher {
     cursor.reset()
     lfsNotePath = ""
   }
-  onEditingSettingsChanged: {
-    if (editingSettings) {
-      loadFolders()
-      settingsPage.resetScroll()
-      Qt.callLater(settingsPage.focusBack)
-    } else {
-      Qt.callLater(function () {
-        root.forceActiveFocus()
-      })
+  // When Settings hides, FoamyPopup gives the keys back to this view.
+  onEditingSettingsChanged: if (editingSettings) {
+    loadFolders()
+    settingsPage.resetScroll()
+    Qt.callLater(settingsPage.focusBack)
+  }
+
+  Connections {
+    target: root.queue
+    function onFailed(key) {
+      if (key === "repositoryFolders")
+        root.loadFolders()
     }
   }
 
@@ -169,7 +180,8 @@ PanelKeyCatcher {
     lfsNotePath = lfsNotePath === repo.path ? "" : String(repo.path)
   }
 
-  // Preview/tests: open a row's Git LFS note with the cursor on its LFS button.
+  // Preview/tests: open a row's Git LFS note with the pointer's cursor on
+  // its LFS button.
   function clearCursor() {
     cursor.reset()
     lfsNotePath = ""
@@ -180,7 +192,7 @@ PanelKeyCatcher {
     lfsNotePath = String(repos[row].path)
     cursor.hover(stops.infos[row])
   }
-  // Preview/tests: the keyboard cursor on the footer's Refresh button.
+  // Preview/tests: the pointer's cursor on the footer's Refresh button.
   function showRefreshCursor() {
     cursor.hover(refreshStop)
   }
@@ -189,7 +201,8 @@ PanelKeyCatcher {
     settingsPage.keepVisible(lfsSection.visible ? lfsSection : refreshSection)
   }
 
-  function activate(index) {
+  // byKeys: a key activated it (Enter), not the pointer.
+  function activate(index, byKeys) {
     if (index < 0)
       return
     var info = stops.infos.indexOf(index)
@@ -199,8 +212,10 @@ PanelKeyCatcher {
     else if (trust >= 0) {
       root.trustRequested(repos[trust], true)
       lfsNotePath = ""
-      // stay on that repository once its LFS button goes
-      cursor.hover(stops.rows[trust])
+      // stay on that repository once its LFS button goes, with the look of
+      // what acted: the keys' cursor after Enter, the pointer's after a click
+      cursor.index = stops.rows[trust]
+      cursor.byKeys = byKeys === true
     } else if (stops.rows.indexOf(index) >= 0)
       root.repositoryRequested(repos[stops.rows.indexOf(index)])
     else if (index === refreshStop) {
@@ -333,6 +348,7 @@ PanelKeyCatcher {
         title: FoamyI18n.t("GitHub")
         meta: root.displayTitle
         settingsHasCursor: cursor.at(root.settingsStop)
+        cursorByKeys: cursor.byKeys
         onSettingsClicked: root.settingsRequested()
         onSettingsHovered: function (hovered) {
           if (hovered)
@@ -346,12 +362,14 @@ PanelKeyCatcher {
             tooltipText: (root.pullableCount > 0 ? FoamyI18n.tn("Pull %1 repositories", root.pullableCount) : FoamyI18n.t("Nothing to pull")) + " · P"
             actionEnabled: !root.busy && root.pullableCount > 0
             hasCursor: cursor.at(root.pullAllStop)
+            cursorByKeys: cursor.byKeys
             foreground: FoamyPalette.secondaryText
             onHoveredChanged: if (hovered)
               cursor.hover(root.pullAllStop)
             onClicked: root.pullAll()
           }
         ]
+        // On the hero band: the counts are measured on root.bandSurface.
         Flow {
           Layout.fillWidth: true
           spacing: FoamyStyle.padding
@@ -359,26 +377,27 @@ PanelKeyCatcher {
             value: root.totals.aheadRepos
             label: FoamyI18n.t("ahead")
             symbol: "↑"
-            tint: FoamyPalette.onSurface(FoamyPalette.success)
+            tint: FoamyPalette.onSurface(FoamyPalette.success, root.bandSurface)
           }
           SummaryCount {
             value: root.totals.behindRepos
             label: FoamyI18n.t("behind")
             symbol: "↓"
-            tint: FoamyPalette.onSurface(FoamyPalette.info)
+            tint: FoamyPalette.onSurface(FoamyPalette.info, root.bandSurface)
           }
           SummaryCount {
             value: root.totals.dirtyRepos
             label: FoamyI18n.t("changed")
             symbol: "•"
-            tint: FoamyPalette.onSurface(FoamyPalette.warning)
+            tint: FoamyPalette.onSurface(FoamyPalette.warning, root.bandSurface)
           }
           SummaryCount {
+            objectName: "githubFailedCount"
             visible: value > 0
             value: root.totals.failedRepos
             label: FoamyI18n.t("failed")
             symbol: "!"
-            tint: FoamyPalette.onSurface(FoamyPalette.error)
+            tint: FoamyPalette.onSurface(FoamyPalette.error, root.bandSurface)
           }
         }
       }
@@ -388,6 +407,7 @@ PanelKeyCatcher {
       }
       Text {
         id: statusWarning
+        objectName: "githubStatusWarning"
         visible: !!root.service && (root.service.lastError !== "" || root.sync.stale)
         x: FoamyStyle.padding
         width: parent.width - FoamyStyle.padding * 2
@@ -396,7 +416,7 @@ PanelKeyCatcher {
         textFormat: Text.PlainText
         wrapMode: Text.WordWrap
         horizontalAlignment: Text.AlignLeft
-        color: root.service && root.service.lastError !== "" ? Commons.Color.urgent : FoamyPalette.onSurface(FoamyPalette.warning)
+        color: root.service && root.service.lastError !== "" ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.onSurface(FoamyPalette.warning)
         font.family: FoamyStyle.fontFamily
         font.pixelSize: FoamyStyle.font.bodySmall
         Accessible.role: root.service && root.service.lastError !== "" ? Accessible.AlertMessage : Accessible.StaticText
@@ -425,12 +445,13 @@ PanelKeyCatcher {
       bottomPadding: 0
       spacing: FoamyStyle.gapLarge
       Text {
+        objectName: "githubEmptyList"
         visible: root.repos.length === 0
         x: FoamyStyle.padding
         width: parent.width - FoamyStyle.padding * 2
         topPadding: FoamyStyle.gapLarge
         bottomPadding: FoamyStyle.gapLarge
-        text: !root.service ? "" : root.service.lastError !== "" ? FoamyI18n.t("Repository status is unavailable. Try Refresh again.") : root.service.lastChecked === 0 ? FoamyI18n.t("Checking local repositories…") : root.service.status.repoCount === 0 ? FoamyI18n.t("No repositories yet. Add a folder in Settings.") : FoamyI18n.t("All repositories are clean and match their upstream")
+        text: !root.service ? "" : root.service.status.ok === false ? FoamyI18n.t("Repository status is unavailable. Try Refresh again.") : root.service.lastChecked === 0 ? FoamyI18n.t("Checking local repositories…") : root.service.status.repoCount === 0 ? FoamyI18n.t("No repositories yet. Add a folder in Settings.") : FoamyI18n.t("All repositories are clean and match their upstream")
         textFormat: Text.PlainText
         wrapMode: Text.WordWrap
         horizontalAlignment: Text.AlignLeft
@@ -452,6 +473,7 @@ PanelKeyCatcher {
         refreshEnabled: !root.busy
         refreshTooltip: root.service && root.service.syncing ? FoamyI18n.t("Fetching repositories…") : FoamyI18n.t("Fetch remotes and refresh")
         refreshHasCursor: cursor.at(root.refreshStop)
+        cursorByKeys: cursor.byKeys
         onRefreshHovered: function (hovered) {
           if (hovered)
             cursor.hover(root.refreshStop)
@@ -510,7 +532,7 @@ PanelKeyCatcher {
             translate: FoamyI18n.t
             Accessible.name: FoamyI18n.t("Repository folder %1", [folderRow.index + 1])
             onPasteErrorChanged: if (pasteError !== "")
-              root.settingsErrorReported(pasteError)
+              root.settingsErrorReported(FoamyI18n.t(pasteError))
             onTextEdited: folderRows.setProperty(folderRow.index, "path", text)
             onEditingFinished: root.foldersEdited(root.folderList())
             onInputActiveFocusChanged: if (inputActiveFocus)
@@ -576,6 +598,9 @@ PanelKeyCatcher {
         compact: true
         label: Prefs.value(Schema.fields, root.settings, "inotifyEnabled") ? FoamyI18n.t("Fallback refresh every") : FoamyI18n.t("Refresh every")
         value: String(Prefs.value(Schema.fields, root.settings, "refreshIntervalSec"))
+        // A pick the queue refuses gives way at once.
+        queue: root.queue
+        queueKey: "refreshIntervalSec"
         options: [
           {
             value: "0",
@@ -607,6 +632,8 @@ PanelKeyCatcher {
         compact: true
         label: FoamyI18n.t("Fetch remotes every")
         value: String(Prefs.value(Schema.fields, root.settings, "fetchIntervalSec"))
+        queue: root.queue
+        queueKey: "fetchIntervalSec"
         options: [
           {
             value: "300",
@@ -664,6 +691,7 @@ PanelKeyCatcher {
     spacing: FoamyStyle.gapSmall
     Text {
       id: countValue
+      objectName: "summaryCountValue"
       text: parent.symbol + " " + FoamyI18n.number(parent.value)
       textFormat: Text.PlainText
       color: parent.tint
@@ -687,7 +715,12 @@ PanelKeyCatcher {
     readonly property bool unavailable: !!repo && repo.complete === false
     readonly property string meta: Model.repositoryMeta(repo, FoamyI18n.t, FoamyI18n.tn)
     readonly property string syncError: Model.syncErrorText(repo, FoamyI18n.t)
+    readonly property alias errorTooltip: errorTip
     readonly property color stateColor: !repo ? FoamyPalette.success : repo.complete === false || repo.syncError ? FoamyPalette.error : repo.dirtyCount > 0 ? FoamyPalette.warning : repo.behind > 0 ? FoamyPalette.info : FoamyPalette.success
+    // The row under the cursor (its strongest fill): status text and marks
+    // are measured there, so they keep one colour at rest and under the
+    // cursor.
+    readonly property color statusSurface: Qt.tint(FoamyPalette.background, fill)
 
     height: content.implicitHeight + FoamyStyle.rowPadding * 2 + (lfsPanel.visible ? lfsPanel.implicitHeight + FoamyStyle.gap : 0)
     readonly property int rowStop: root.stops.rows[rowIndex] !== undefined ? root.stops.rows[rowIndex] : -1
@@ -706,6 +739,7 @@ PanelKeyCatcher {
     }
     Component.onCompleted: lfsNote.expanded = noteWanted
     hasCursor: cursor.at(rowStop)
+    byKeys: cursor.byKeys
     onHovered: cursor.hover(rowStop)
     Accessible.role: Accessible.ListItem
     Accessible.name: repo ? String(repo.label) : ""
@@ -721,11 +755,13 @@ PanelKeyCatcher {
       anchors.rightMargin: FoamyStyle.gapSmall
       spacing: FoamyStyle.rowPadding
 
+      // The 2 px bar alone carries the state.
       Rectangle {
+        objectName: "githubStateBar"
         Layout.preferredWidth: 2
         Layout.preferredHeight: FoamyStyle.controlHeight
         radius: FoamyStyle.pillRadius(width)
-        color: repoRow.stateColor
+        color: FoamyPalette.onSurface(repoRow.stateColor, repoRow.statusSurface)
       }
 
       ColumnLayout {
@@ -782,8 +818,10 @@ PanelKeyCatcher {
             height: repoRow.trusted ? chip.height : lfsButton.height
             Rectangle {
               id: chip
+              objectName: "githubLfsChip"
               visible: repoRow.trusted
-              x: FoamyStyle.gapSmall
+              anchors.left: parent.left
+              anchors.leftMargin: FoamyStyle.gapSmall
               width: chipText.implicitWidth + FoamyStyle.gap * 2
               height: chipText.implicitHeight + FoamyStyle.gapTiny * 2
               radius: FoamyStyle.pillRadius(height)
@@ -792,10 +830,12 @@ PanelKeyCatcher {
               Accessible.name: FoamyI18n.t("Git LFS, trusted")
               Text {
                 id: chipText
+                objectName: "githubLfsChipText"
                 anchors.centerIn: parent
                 text: FoamyI18n.t("LFS")
                 textFormat: Text.PlainText
-                color: FoamyPalette.onSurface(FoamyPalette.success)
+                // On the chip's tint, over the row under the cursor.
+                color: FoamyPalette.onSurface(FoamyPalette.success, Qt.tint(repoRow.statusSurface, chip.color))
                 font.family: FoamyStyle.fontFamily
                 font.pixelSize: FoamyStyle.font.caption
                 font.weight: Font.DemiBold
@@ -805,7 +845,8 @@ PanelKeyCatcher {
               id: lfsButton
               objectName: "githubLfsButton"
               visible: !repoRow.trusted
-              x: FoamyStyle.gapSmall
+              anchors.left: parent.left
+              anchors.leftMargin: FoamyStyle.gapSmall
               implicitHeight: FoamyStyle.iconSize + FoamyStyle.gapSmall * 2
               iconName: "info"
               iconSize: FoamyStyle.iconSize - 2
@@ -813,6 +854,7 @@ PanelKeyCatcher {
               foreground: repoRow.noteWanted ? FoamyPalette.text : FoamyPalette.secondaryText
               color: active && (repoRow.noteWanted || hasCursor || hovered) ? FoamyPalette.hoverFill : "transparent"
               hasCursor: cursor.at(repoRow.infoStop)
+              cursorByKeys: cursor.byKeys
               Accessible.name: FoamyI18n.t("This repository uses Git LFS")
               Accessible.checkable: true
               Accessible.checked: repoRow.noteWanted
@@ -826,6 +868,7 @@ PanelKeyCatcher {
           }
           Text {
             id: errorText
+            objectName: "githubRowError"
             visible: statusLine.hasError
             width: statusLine.errorInline ? Math.max(0, statusLine.width - metaText.width - statusLine.badgeSpace) : statusLine.width
             text: (statusLine.errorInline ? " · " : "") + repoRow.syncError
@@ -833,7 +876,7 @@ PanelKeyCatcher {
             elide: Text.ElideRight
             maximumLineCount: 1
             horizontalAlignment: Text.AlignLeft
-            color: FoamyPalette.onSurface(FoamyPalette.error)
+            color: FoamyPalette.onSurface(FoamyPalette.error, repoRow.statusSurface)
             font.family: FoamyStyle.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
             Accessible.role: Accessible.AlertMessage
@@ -842,9 +885,18 @@ PanelKeyCatcher {
               id: errorHover
             }
             PanelToolTip {
+              id: errorTip
+              objectName: "githubRowErrorTip"
               visible: errorHover.hovered && errorText.truncated
-              text: repoRow.syncError
+              width: Math.min(implicitWidth, Style.space(320))
+              text: FoamyText.cap(repoRow.syncError, 3, 200)
               fontFamily: FoamyStyle.fontFamily
+              Binding {
+                target: errorTip.contentItem
+                property: "wrapMode"
+                value: Text.Wrap
+                when: errorTip.contentItem !== null
+              }
             }
           }
         }
@@ -903,9 +955,10 @@ PanelKeyCatcher {
         text: FoamyI18n.t("Trust this repository")
         iconName: "check"
         hasCursor: cursor.at(repoRow.trustStop)
+        cursorByKeys: cursor.byKeys
         onHoveredChanged: if (hovered)
           cursor.hover(repoRow.trustStop)
-        onClicked: root.activate(repoRow.trustStop)
+        onClicked: root.activate(repoRow.trustStop, false)
       }
     }
   }

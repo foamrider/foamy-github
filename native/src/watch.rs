@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::json::Json;
 use crate::paths;
-use crate::status::{self, Checked, Folder, Repository, Row, ScanBudget, Trust};
+use crate::status::{self, Folder, Repository, Row, ScanBudget, Trust};
 
 pub const MAX_WATCHES: usize = 8192;
 pub const MAX_WATCH_LINKS: usize = 32768;
@@ -92,8 +92,9 @@ impl Inotify {
                     self.paths.insert(wd, path.clone());
                 }
                 // A concurrent move/delete is covered by its parent watch and
-                // next batch; an unreadable directory is skipped like Git does.
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::ACCESS) => continue,
+                // next batch; any other error that skips a directory in a
+                // scan skips its watch too.
+                Err(errno) if status::skips_directory(errno.raw_os_error()) => continue,
                 Err(errno) => {
                     let code = errno.raw_os_error();
                     let mut text = format!("[Errno {code}] Cannot monitor ").into_bytes();
@@ -167,15 +168,19 @@ pub fn repository_directories(repo: &Repository, trust: &Trust) -> Result<BTreeS
     // Couldn't pin (moved, deleted, broken .git pointer): plan hardened,
     // like an untrusted repository, and keep watching the rest.
     let pin = status::trusted_pin(&repo.path, trust).ok().flatten();
-    let checked = match pin {
-        Some(pin) => Checked::trusted(std::sync::Arc::new(pin)),
+    let policy = match pin {
+        Some(pin) => crate::config::Policy::trusted(std::sync::Arc::new(pin)),
         None => match status::untrusted_status_policy(&repo.path) {
-            Ok(checked) => checked,
+            Ok(policy) => policy,
             Err(error) if error.is_inspection() => return Ok(BTreeSet::new()),
             Err(error) => return Err(error),
         },
     };
-    plan(&repo.path, &checked.policy)
+    let directories = plan(&repo.path, &policy)?;
+    if let Some(pin) = &policy.pin {
+        pin.verify_absent()?;
+    }
+    Ok(directories)
 }
 
 fn plan(root: &[u8], policy: &crate::config::Policy) -> Result<BTreeSet<Vec<u8>>> {
@@ -676,10 +681,12 @@ mod tests {
     }
 
     #[test]
-    fn watch_errors_name_the_directory() {
+    fn a_vanished_directory_is_skipped_and_too_many_watches_is_an_error() {
         let mut notify = Inotify::new().unwrap();
         let missing = BTreeSet::from([b"/nonexistent/foamy-github".to_vec()]);
         notify.reconcile(&missing).unwrap(); // ENOENT is skipped
+        let deep = BTreeSet::from([[&b"/"[..], &[b'd'; 4096]].concat()]);
+        notify.reconcile(&deep).unwrap(); // and so is ENAMETOOLONG
         let too_many: BTreeSet<Vec<u8>> = (0..=MAX_WATCHES)
             .map(|n| format!("/d{n}").into_bytes())
             .collect();
@@ -704,7 +711,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found.len(), 1);
-        let dir = std::env::temp_dir().join(format!("foamy-github-walk-{}", std::process::id()));
+        let dir = crate::pin::test_directory("foamy-github-walk-");
         for index in 0..100 {
             std::fs::create_dir_all(dir.join(format!("d{index}"))).unwrap();
         }

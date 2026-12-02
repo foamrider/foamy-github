@@ -135,6 +135,19 @@ pub fn terminating() -> bool {
     registry().terminating
 }
 
+/// Never returns once a stop signal arrived. The signal kills the Git
+/// processes before it removes the private files, so the work they ran can
+/// end first; returning from `main` then would exit with that work's code
+/// and could end the process before the files are gone. `terminate` ends
+/// the process instead.
+pub fn wait_if_terminating() {
+    if terminating() {
+        loop {
+            thread::park();
+        }
+    }
+}
+
 // ---- running Git ---------------------------------------------------------------
 
 /// How Git is started: sandboxed (exec restricted to Git, where Landlock
@@ -214,8 +227,9 @@ fn build(run: &Run<'_>) -> Result<Command> {
     let landlock = if run.sandbox { pin::exec_only() } else { None };
     let mut argv: Vec<OsString> = Vec::new();
     let mut inherit: Vec<RawFd> = Vec::new();
+    let mut data_files = Vec::new();
     if let Some(pin) = run.pin {
-        argv.extend(pin.prefix()?);
+        argv.extend(pin.prefix(&mut data_files)?);
         inherit.extend(pin.fds());
     }
     let mut restrict_here = None;
@@ -271,6 +285,9 @@ fn build(run: &Run<'_>) -> Result<Command> {
         command.pre_exec(move || {
             rustix::process::setsid()?;
             rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+            for file in &data_files {
+                rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+            }
             for &fd in &fds {
                 // SAFETY: the fds are open in the parent until the spawn returns.
                 let fd = BorrowedFd::borrow_raw(fd);
@@ -658,5 +675,46 @@ mod tests {
     fn metadata_is_bounded() {
         assert!(metadata(vec![b'x'; 4096]).is_ok());
         assert!(metadata(vec![b'x'; 4097]).is_err());
+    }
+
+    #[test]
+    fn stderr_is_drained_and_only_its_head_is_kept() {
+        // Fetch, push and pull have no output limit: 1 MiB of diagnostics
+        // must neither block the command nor stay in memory.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                // `&&`: a writer killed by a closed pipe fails the command.
+                "printf 'fatal: first' >&2; head -c 1048576 /dev/zero >&2 && printf out",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = Vec::new();
+        let mut consume = |chunk: &[u8]| {
+            stdout.extend_from_slice(chunk);
+            Ok(())
+        };
+        // The deadline is only a safety bound: pump returns when the child
+        // closes both pipes.
+        let kept = pump(
+            &mut child,
+            Instant::now() + Duration::from_secs(10),
+            &mut consume,
+            None,
+        )
+        .expect("the command did not finish: its stderr was not drained");
+        assert!(
+            child.wait().unwrap().success(),
+            "the command was killed: its stderr was closed before it ended"
+        );
+        assert_eq!(kept.len(), MAX_DIAGNOSTIC_BYTES);
+        // The first lines hold the cause that concise_error shows.
+        assert!(kept.starts_with(b"fatal: first"), "the head was not kept");
+        assert_eq!(stdout, b"out");
     }
 }

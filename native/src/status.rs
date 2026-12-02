@@ -135,8 +135,27 @@ fn is_dir(path: &[u8]) -> bool {
     std::fs::metadata(paths::os(path)).is_ok_and(|meta| meta.is_dir())
 }
 
+/// Whether an error on a directory skips it instead of failing the scan or
+/// the watch: it went away or was replaced meanwhile, it is unreadable (Git
+/// skips it too), its path is too long to open (4096 bytes or more), or it
+/// is on a dead FUSE or NFS mount (ENOTCONN, ESTALE), which would otherwise
+/// stop monitoring of every repository at each retry. Any other error, EIO
+/// included, still fails: it can be a real fault the user should see.
+pub fn skips_directory(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOENT
+            | libc::ENOTDIR
+            | libc::EACCES
+            | libc::EPERM
+            | libc::ENAMETOOLONG
+            | libc::ENOTCONN
+            | libc::ESTALE
+    )
+}
+
 /// Streams a directory's entries; `visit(name, is_dir_not_link, is_link)`.
-/// A directory removed, replaced or unreadable meanwhile ends the listing.
+/// An error that [`skips_directory`] ends the listing.
 pub fn scan_dir(
     path: &[u8],
     budget: &mut ScanBudget,
@@ -144,27 +163,13 @@ pub fn scan_dir(
 ) -> Result<()> {
     let entries = match std::fs::read_dir(paths::os(path)) {
         Ok(entries) => entries,
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::EPERM)
-            ) =>
-        {
-            return Ok(());
-        }
+        Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
         Err(error) => return Err(Error::os(error, Some(path))),
     };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::EPERM)
-                ) =>
-            {
-                return Ok(());
-            }
+            Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
             Err(error) => return Err(Error::os(error, Some(path))),
         };
         budget.check()?;
@@ -488,38 +493,13 @@ impl Row {
     }
 }
 
-/// A policy and what must outlive it: the pin its overlay was derived
-/// from (its private copies stay mounted) and the overlay's files, removed
-/// when this goes.
-pub struct Checked {
-    pub policy: Policy,
-    _pin: Option<Arc<Pin>>,
-    files: Vec<Vec<u8>>,
-}
-
-impl Drop for Checked {
-    fn drop(&mut self) {
-        config::remove_files(&self.files);
-    }
-}
-
-impl Checked {
-    pub fn trusted(pin: Arc<Pin>) -> Checked {
-        Checked {
-            policy: Policy::trusted(pin),
-            _pin: None,
-            files: Vec::new(),
-        }
-    }
-}
-
 /// Policy for untrusted inspection. With bubblewrap: pin first, snapshot
 /// through the pin, and run every command in the read-only namespace with
 /// a frozen minimal config, so a mid-check edit to the repository's config
 /// is invisible to Git (Landlock stays on as a second layer). Without it:
 /// the snapshot overrides and Landlock alone (README: residual race).
-pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
-    let pin = match pin::pin_repository(repo) {
+pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
+    let pin = match pin::pin_readonly(repo) {
         Ok(pin) => pin,
         Err(error) => {
             let mut message = b"Could not open the repository: ".to_vec();
@@ -528,22 +508,13 @@ pub fn untrusted_status_policy(repo: &[u8]) -> Result<Checked> {
         }
     };
     let Some(pin) = pin else {
-        return Ok(Checked {
-            policy: config::repository_policy(repo, None)?,
-            _pin: None,
-            files: Vec::new(),
-        });
+        return config::repository_policy(repo, None);
     };
     let pin = Arc::new(pin);
     let mut policy = config::repository_policy(repo, Some(pin.clone()))?;
-    let (overlay, files) =
-        config::config_overlay(&pin, &config::overlay_config(&policy.snapshot, false))?;
-    policy.pin = Some(Arc::new(overlay));
-    Ok(Checked {
-        policy,
-        _pin: Some(pin),
-        files,
-    })
+    let minimal = config::overlay_config(&policy.snapshot, false);
+    policy.pin = Some(Arc::new(pin.with_config(config::config_text(&minimal))?));
+    Ok(policy)
 }
 
 /// `dirty_entries`: porcelain v1 entries (a rename's second path is no entry).
@@ -582,6 +553,27 @@ pub fn dirty_entries(repo: &[u8], policy: &Policy) -> Result<u64> {
     Ok(count)
 }
 
+/// A full Git refname (`refs/…`) safe to pass as `<upstream>...HEAD` to
+/// `git rev-list`: never an option (`-…`), never containing `..`, `@{`,
+/// spaces, control characters or revision operators. Non-UTF-8 bytes >= 0x80
+/// stay valid so arbitrary byte branch names round-trip.
+pub fn valid_upstream_ref(name: &[u8]) -> bool {
+    if !name.starts_with(b"refs/")
+        || name.len() <= 5
+        || name.len() > git::MAX_METADATA_BYTES
+        || name.ends_with(b"/")
+        || name.ends_with(b".")
+        || name.windows(2).any(|w| w == b".." || w == b"@{")
+        || name
+            .iter()
+            .any(|&b| b <= 0x20 || b == 0x7f || b"~^:?*[\\".contains(&b))
+    {
+        return false;
+    }
+    name.split(|&b| b == b'/')
+        .all(|part| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock"))
+}
+
 fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
     let path = &repo.path;
     row.identity = policy
@@ -593,30 +585,54 @@ fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
         &policy.run(path, &[b"symbolic-ref", b"--quiet", b"--short", b"HEAD"]),
         &[1],
     )?;
-    let upstream = if !branch.is_empty() {
+    let (upstream_ref, upstream) = if !branch.is_empty() {
         let reference = [b"refs/heads/".as_slice(), &branch].concat();
-        git::checked_text(
-            &policy.run(
-                path,
-                &[
-                    b"for-each-ref",
-                    b"--format=%(upstream:short)",
-                    b"--",
-                    &reference,
-                ],
+        let finished = git::run_git(&policy.run(
+            path,
+            &[
+                b"for-each-ref",
+                b"--format=%(upstream)%00%(upstream:short)",
+                b"--",
+                &reference,
+            ],
+        ))?;
+        if !finished.success() {
+            return Err(Error::inspection(git::concise_error(
+                Some(&finished),
+                "Could not inspect the repository. Open it in lazygit.",
+            )));
+        }
+        let raw = finished
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&finished.stdout);
+        match raw.iter().position(|&b| b == 0) {
+            Some(at) => (
+                git::metadata(raw[..at].to_vec())?,
+                git::metadata(raw[at + 1..].to_vec())?,
             ),
-            &[],
-        )?
+            None if raw.is_empty() => (Vec::new(), Vec::new()),
+            None => {
+                return Err(Error::inspection(
+                    "Could not inspect the repository. Open it in lazygit.",
+                ));
+            }
+        }
     } else {
         branch = git::checked_text(
             &policy.run(path, &[b"rev-parse", b"--verify", b"--short", b"HEAD"]),
             &[],
         )?;
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let (mut ahead, mut behind) = (0, 0);
-    if !upstream.is_empty() {
-        let range = [upstream.as_slice(), b"...HEAD"].concat();
+    if !upstream_ref.is_empty() || !upstream.is_empty() {
+        if !valid_upstream_ref(&upstream_ref) || upstream.is_empty() {
+            return Err(Error::inspection(
+                "Could not inspect the repository. Open it in lazygit.",
+            ));
+        }
+        let range = [upstream_ref.as_slice(), b"...HEAD"].concat();
         let counts = git::checked_text(
             &policy.run(path, &[b"rev-list", b"--count", b"--left-right", &range]),
             &[],
@@ -632,6 +648,9 @@ fn inspect(repo: &Repository, policy: &Policy, row: &mut Row) -> Result<()> {
         ahead = numbers[1].parse::<u64>().map_err(|_| invalid())?;
     }
     let dirty_count = dirty_entries(path, policy)?;
+    if let Some(pin) = &policy.pin {
+        pin.verify_absent()?;
+    }
     row.branch = branch;
     row.upstream = upstream;
     row.ahead = ahead;
@@ -647,11 +666,11 @@ fn repository_row(repo: &Repository, pin: Option<Arc<Pin>>) -> Row {
     let mut row = Row::new(repo);
     row.trusted = pin.is_some();
     let result = (|| {
-        let checked = match pin {
-            Some(pin) => Checked::trusted(pin),
+        let policy = match pin {
+            Some(pin) => Policy::trusted(pin),
             None => untrusted_status_policy(&repo.path)?,
         };
-        inspect(repo, &checked.policy, &mut row)
+        inspect(repo, &policy, &mut row)
     })();
     if let Err(error) = result {
         // Unknown must never become clean, nor hide this repository.
@@ -826,7 +845,8 @@ fn now() -> i64 {
 }
 
 /// `payload_from_rows`: rows sorted affected (or failed to fetch) first,
-/// then by label; totals; the cached fetch state with `syncing` and `stale`.
+/// then by label; totals; the cached fetch state with `syncing` and `stale`,
+/// its failures only those of these rows.
 pub fn payload_from_rows(mut rows: Vec<Row>, folders: &[Folder]) -> Result<Obj> {
     let mut state = read_sync_state()?;
     let failures: Vec<(Vec<u8>, Vec<u8>)> = match state.get("failures") {
@@ -870,8 +890,20 @@ pub fn payload_from_rows(mut rows: Vec<Row>, folders: &[Folder]) -> Result<Obj> 
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     let rows: Vec<Row> = keyed.into_iter().map(|(_, row)| row).collect();
 
-    let failed = match state.get("failures") {
-        Some(Json::Arr(list)) => list.len(),
+    // The cache keeps the last fetch's failures until the next fetch, also
+    // for repositories no longer scanned (a folder change starts no fetch):
+    // only those with a row count and are listed.
+    let failed = match state.get_mut("failures") {
+        Some(Json::Arr(list)) => {
+            list.retain(|failure| match failure {
+                Json::Obj(failure) => {
+                    let path = failure.get("path").map_or_else(Vec::new, Json::py_str);
+                    rows.iter().any(|row| row.repo.path == path)
+                }
+                _ => false,
+            });
+            list.len()
+        }
         _ => 0,
     };
     state.set("syncing", Json::Bool(marker_is_running()));
@@ -922,70 +954,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folders_are_validated_and_merged() {
-        let folders = parse_folders(
-            br#"["~/Projects", "~/Projects", " /tmp/repo ", {"path": "/tmp/repo", "depth": 4}]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            folders,
-            [
-                Folder {
-                    path: b"~/Projects".to_vec(),
-                    depth: 2
-                },
-                Folder {
-                    path: b"/tmp/repo".to_vec(),
-                    depth: 4
-                }
-            ]
-        );
-        for (raw, message) in [
-            (&b"nope"[..], "Repository folders must be a JSON list"),
-            (b"{}", "Use a list of at most 32 repository folders"),
-            (
-                b"[1]",
-                "Use an absolute path or ~/ for every repository folder",
-            ),
-            (
-                b"[\"~someone\"]",
-                "Use an absolute path or ~/ for every repository folder",
-            ),
-            (
-                b"[{\"path\": \"/a\", \"depth\": true}]",
-                "Choose a scan depth from 0 to 5 levels",
-            ),
-            (
-                b"[{\"path\": \"/a\", \"depth\": 1.0}]",
-                "Choose a scan depth from 0 to 5 levels",
-            ),
-            (
-                b"[{\"path\": \"/a\", \"depth\": 6}]",
-                "Choose a scan depth from 0 to 5 levels",
-            ),
-        ] {
-            assert_eq!(parse_folders(raw).unwrap_err().to_string(), message);
-        }
-        let many = format!("[{}]", vec!["\"/a\""; 33].join(","));
-        assert!(parse_folders(many.as_bytes()).is_err());
-    }
-
-    #[test]
     fn trust_list_rules() {
         let trust = Trust::parse(br#"["/bare", {"path": "/r", "identity": "1:2:3|4:5:6"}, {"path": "/s", "identity": "1:2:0|4:5:6"}, {"path": "/t", "identity": "1:2:3"}]"#).unwrap();
         assert_eq!(trust.entries, [(b"/r".to_vec(), "1:2:3|4:5:6".to_string())]);
         assert!(trust.covers(b"/r", "1:2:3|4:5:6"));
         assert!(!trust.covers(b"/r", ""));
         assert!(!trust.covers(b"/other", "1:2:3|4:5:6"));
-        for raw in [
-            &b"{}"[..],
-            b"[1]",
-            b"x",
-            br#"[{"path": "rel", "identity": "1"}]"#,
-            br#"[{"path": "/a"}]"#,
-        ] {
-            assert!(Trust::parse(raw).is_err());
-        }
         assert!(Trust::all().covers(b"/anything", ""));
     }
 
@@ -998,8 +972,38 @@ mod tests {
     }
 
     #[test]
+    fn upstream_ref_validation_blocks_options_and_ranges() {
+        assert!(valid_upstream_ref(b"refs/remotes/origin/main"));
+        assert!(valid_upstream_ref(b"refs/heads/up\xff"));
+        assert!(valid_upstream_ref(b"refs/heads/--output=/tmp/x"));
+        for bad in [
+            &b""[..],
+            b"--output=/tmp/x",
+            b"origin/main",
+            b"refs/",
+            b"refs/heads/a..b",
+            b"refs/heads/a@{0}",
+            b"refs/heads/a^2",
+            b"refs/heads/a~1",
+            b"refs/heads/a:b",
+            b"refs/heads/a b",
+            b"refs/heads/.hidden",
+            b"refs/heads/x.lock",
+            b"refs/heads//x",
+            b"refs/heads/x/",
+            b"refs/heads/x.",
+        ] {
+            assert!(
+                !valid_upstream_ref(bad),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
     fn scan_budget_stops_reading_at_the_limit() {
-        let dir = std::env::temp_dir().join(format!("foamy-github-budget-{}", std::process::id()));
+        let dir = crate::pin::test_directory("foamy-github-budget-");
         for index in 0..100 {
             std::fs::create_dir_all(dir.join(format!("d{index}"))).unwrap();
         }
@@ -1011,22 +1015,78 @@ mod tests {
         });
         assert!(result.unwrap_err().to_string().contains("scan limit"));
         assert_eq!(seen, 10);
-        // A directory that vanished meanwhile is no error.
+        // A directory that vanished meanwhile is no error, nor is one whose
+        // path is too long to open.
         assert!(
             scan_dir(b"/nonexistent/foamy", &mut ScanBudget::new(), |_, _, _| Ok(
                 ()
             ))
             .is_ok()
         );
+        let deep = [&b"/"[..], &[b'd'; 4096]].concat();
+        assert!(scan_dir(&deep, &mut ScanBudget::new(), |_, _, _| Ok(())).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn parallel_keeps_order() {
-        let items: Vec<u32> = (0..50).collect();
+    fn a_dead_mount_is_skipped_like_an_unreadable_directory_but_an_io_error_is_not() {
+        // The rule scan_dir and the watcher's reconcile share. A dead FUSE
+        // or NFS mount in a watched worktree must not stop monitoring of
+        // every repository at each retry; EIO can be a real fault and
+        // still fails. A real dead mount needs FUSE or NFS in the test.
+        for (errno, skipped) in [
+            (libc::EACCES, true),
+            (libc::ENOTCONN, true),
+            (libc::ESTALE, true),
+            (libc::EIO, false),
+        ] {
+            assert_eq!(
+                skips_directory(errno),
+                skipped,
+                "{}",
+                crate::error::strerror(errno)
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_maps_every_item_once_in_order_four_at_a_time() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let items: Vec<usize> = (0..50).collect();
+        let calls = AtomicUsize::new(0);
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let gave_up = AtomicBool::new(false);
+        let doubled = parallel(&items, |n| {
+            calls.fetch_add(1, SeqCst);
+            peak.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+            // Stay in the slot until four calls overlap, so that a correct
+            // pool always reaches four. A smaller pool never gets there: the
+            // first call gives up after 10 s and the others do not wait.
+            let patience = Instant::now() + Duration::from_secs(10);
+            while peak.load(SeqCst) < 4 && !gave_up.load(SeqCst) {
+                if Instant::now() > patience {
+                    gave_up.store(true, SeqCst);
+                }
+                std::thread::yield_now();
+            }
+            // Hold the slot a little longer. This is no wait for a result:
+            // it gives a larger pool the time to put a fifth call in here.
+            std::thread::sleep(Duration::from_millis(2));
+            running.fetch_sub(1, SeqCst);
+            n * 2
+        });
+        assert_eq!(doubled, items.iter().map(|n| n * 2).collect::<Vec<_>>());
         assert_eq!(
-            parallel(&items, |n| n * 2),
-            items.iter().map(|n| n * 2).collect::<Vec<_>>()
+            calls.load(SeqCst),
+            items.len(),
+            "each item is mapped exactly once"
+        );
+        // README "Limits": at most four commands at once.
+        assert_eq!(
+            peak.load(SeqCst),
+            4,
+            "parallel() must run four calls at once, never more"
         );
     }
 }

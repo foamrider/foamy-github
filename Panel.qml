@@ -104,6 +104,17 @@ Panel {
     moduleName: root.moduleName
     fields: root.fields
     settings: root.settings
+    onSaved: function (key) {
+      if (key === "trustedRepositories" && root.legacyMigrating) {
+        root.legacyMigrating = false
+        root.legacyMigrated = true
+        prefs.save("trustRepositoryConfig", false)
+      }
+    }
+    onFailed: function (key) {
+      if (key === "trustedRepositories" && root.legacyMigrating)
+        root.legacyMigrating = false
+    }
   }
   // A list hand-edited into an invalid shape reads as empty, and FoamyPrefs
   // refuses to replace it (that would drop every entry): say so, and keep its
@@ -118,6 +129,11 @@ Panel {
     prefs.save(key, value)
   }
 
+  property int trustRequestGeneration: 0
+  property var trustQueue: []
+  property int identityTimeoutMs: 10000
+  property var identityCommandOverride: []
+
   // Per-repository trust (offered for Git LFS repositories).
   function setTrusted(repo, trusted) {
     if (!repo || !repo.path || !repo.identity)
@@ -126,38 +142,119 @@ Panel {
       settingsError = FoamyI18n.t("The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.")
       return
     }
+    var path = String(repo.path)
+    var entry = {
+      path: path,
+      identity: String(repo.identity)
+    }
     settingsError = ""
+    trustQueue = trustQueue.filter(function (item) {
+      return item.path !== path
+    })
     if (!trusted) {
-      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), repo, false))
+      if (identityCheck.repo && identityCheck.repo.path === path) {
+        trustRequestGeneration++
+        identityDeadline.stop()
+        identityCheck.activeGeneration = 0
+        identityCheck.repo = null
+        identityCheck.running = false
+      }
+      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), entry, false))
+      return
+    }
+    if (Service.helperUnavailable) {
+      settingsError = FoamyI18n.t(Service.operationError)
       return
     }
     // Trust is saved only if the repository at that path is still the one
     // that was inspected: re-verify its identity from a fresh pin first.
-    if (identityCheck.running)
+    if (identityCheck.repo && identityCheck.repo.path === path) {
+      if (identityCheck.repo.identity === entry.identity)
+        return
+      trustRequestGeneration++
+      identityDeadline.stop()
+      identityCheck.activeGeneration = 0
+      identityCheck.repo = null
+      trustQueue = [entry].concat(trustQueue)
+      identityCheck.running = false
+      if (!identityCheck.running)
+        startNextIdentityCheck()
       return
-    identityCheck.repo = {
-      path: String(repo.path),
-      identity: String(repo.identity)
     }
-    identityCheck.command = Service.helperCommand(["identity", identityCheck.repo.path])
-    identityCheck.running = true
+    if (trustQueue.length >= 256)
+      return
+    trustQueue = trustQueue.concat([entry])
+    startNextIdentityCheck()
   }
+
+  function startNextIdentityCheck() {
+    if (identityCheck.activeGeneration !== 0 || identityCheck.running || trustQueue.length === 0)
+      return
+    var next = trustQueue[0]
+    var gen = ++trustRequestGeneration
+    trustQueue = trustQueue.slice(1)
+    identityCheck.activeGeneration = gen
+    identityCheck.repo = next
+    identityDeadline.restart()
+    identityCheck.command = identityCommandOverride.length > 0 ? identityCommandOverride : Service.helperCommand(["identity", next.path])
+    identityCheck.running = true
+    if (!identityCheck.running && identityCheck.activeGeneration === gen)
+      finishIdentityCheck(gen, -1, false)
+  }
+
+  function finishIdentityCheck(gen, exitCode, timedOut) {
+    if (gen === 0 || gen !== identityCheck.activeGeneration)
+      return
+    identityDeadline.stop()
+    var checked = identityCheck.repo
+    var current = !timedOut && exitCode === 0 ? String(identityOutput.text || "").trim() : ""
+    identityCheck.activeGeneration = 0
+    identityCheck.repo = null
+    if (!checked)
+      return
+    if (Service.markUnavailable(exitCode))
+      root.settingsError = FoamyI18n.t(Service.operationError)
+    else if (!timedOut && exitCode === 0 && current !== "" && current === checked.identity)
+      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), checked, true))
+    else
+      root.settingsError = FoamyI18n.t("Repository changed; refresh and try again.")
+    if (!identityCheck.running)
+      Qt.callLater(root.startNextIdentityCheck)
+  }
+
+  Timer {
+    id: identityDeadline
+    interval: Math.max(1, root.identityTimeoutMs)
+    repeat: false
+    onTriggered: {
+      var gen = identityCheck.activeGeneration
+      if (gen === 0)
+        return
+      if (identityCheck.running) {
+        identityCheck.signal(9)
+        identityCheck.running = false
+      }
+      root.finishIdentityCheck(gen, -1, true)
+    }
+  }
+
   Process {
     id: identityCheck
+    property int activeGeneration: 0
     property var repo: null
     stdout: StdioCollector {
       id: identityOutput
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      var current = String(identityOutput.text || "").trim()
-      if (Service.markUnavailable(exitCode))
-        root.settingsError = FoamyI18n.t(Service.operationError)
-      else if (exitCode === 0 && repo && current !== "" && current === repo.identity)
-        prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), repo, true))
-      else
-        root.settingsError = FoamyI18n.t("Repository changed; refresh and try again.")
-      repo = null
+      root.finishIdentityCheck(identityCheck.activeGeneration, exitCode, false)
+    }
+    onRunningChanged: {
+      if (running)
+        return
+      if (activeGeneration !== 0)
+        root.finishIdentityCheck(activeGeneration, -1, false)
+      Qt.callLater(root.startNextIdentityCheck)
     }
   }
 
@@ -165,22 +262,23 @@ Panel {
   // after the first complete scan, the Git LFS repositories found then become
   // trusted (the only place trust still shows), and the switch is cleared.
   property bool legacyMigrated: false
+  property bool legacyMigrating: false
   function migrateLegacyTrust() {
-    if (legacyMigrated || !member.isLeader || !Service.legacyTrustAll)
+    if (legacyMigrated || legacyMigrating || !member.isLeader || !Service.legacyTrustAll)
       return
     // Clearing the switch without the list saved would drop that trust.
     if (trustLocked)
       return
     if (Service.lastChecked <= 0 || Service.status.ok === false || Service.refreshing)
       return
-    legacyMigrated = true
     var trusted = Model.trustedRepositories(prefs.effectiveSettings)
     Service.repos.forEach(function (repo) {
       if (repo && repo.usesLfs === true && repo.identity)
         trusted = Model.withTrust(trusted, repo, true)
     })
-    prefs.save("trustedRepositories", trusted)
-    prefs.save("trustRepositoryConfig", false)
+    legacyMigrating = true
+    if (!prefs.save("trustedRepositories", trusted))
+      legacyMigrating = false
   }
   Connections {
     target: Service
@@ -209,44 +307,95 @@ Panel {
     prefs.save("repositoryFolders", parsed.folders)
   }
 
+  property bool folderPickActive: false
+  property int folderPickerTimeoutMs: 1840000
+  property var folderPickerCommandOverride: []
+
   // The folder chooser is the desktop's (xdg-desktop-portal, through the
   // helper's pick-folder), a separate window: release the popup while it is open.
   function browseFolder(index) {
-    if (folderPicker.running)
+    if (folderPickActive || folderPicker.running)
       return
+    if (Service.helperUnavailable) {
+      settingsError = FoamyI18n.t(Service.operationError)
+      return
+    }
     browsingRow = index
     returningFromBrowser = true
+    folderPickActive = true
     root.close()
+    folderPickerDeadline.restart()
+    // The helper waits up to 30 minutes for the choice (the dialog waits on
+    // the user) and then answers PORTAL_FAILED; timeout + Timer are backstops.
+    folderPicker.command = folderPickerCommandOverride.length > 0 ? folderPickerCommandOverride : ["timeout", "--kill-after=5s", "1830s"].concat(Service.helperCommand(["pick-folder", FoamyI18n.t("Choose a repository folder"), FoamyI18n.t("Choose")]))
     folderPicker.running = true
+    if (!folderPicker.running && folderPickActive)
+      finishFolderPick(-1, "")
+  }
+
+  function finishFolderPick(exitCode, stdoutText) {
+    if (!folderPickActive)
+      return
+    folderPickActive = false
+    folderPickerDeadline.stop()
+    var row = browsingRow
+    var reply = Model.folderPickReply(exitCode, stdoutText)
+    root.openSettings()
+    if (Service.markUnavailable(exitCode))
+      root.settingsError = FoamyI18n.t(Service.operationError)
+    else if (reply.error === "NO_SESSION_BUS")
+      root.settingsError = FoamyI18n.t("The folder browser needs a session bus, and there is none. Enter a path instead.")
+    else if (reply.error === "PORTAL_UNAVAILABLE")
+      root.settingsError = FoamyI18n.t("No folder browser is running (xdg-desktop-portal). Enter a path instead.")
+    else if (reply.error)
+      root.settingsError = FoamyI18n.t("Couldn't open the folder browser. Enter a path instead.")
+    else if (reply.path && root.view)
+      root.view.setFolderPath(row, reply.path)
+    Qt.callLater(function () {
+      root.returningFromBrowser = false
+      root.browsingRow = -1
+    })
+  }
+
+  Timer {
+    id: folderPickerDeadline
+    interval: Math.max(1, root.folderPickerTimeoutMs)
+    repeat: false
+    onTriggered: {
+      if (!root.folderPickActive)
+        return
+      if (folderPicker.running) {
+        folderPicker.signal(9)
+        folderPicker.running = false
+      }
+      root.finishFolderPick(124, "")
+    }
   }
 
   Process {
     id: folderPicker
-    // The helper waits up to 30 minutes for the choice (the dialog waits on
-    // the user) and then answers PORTAL_FAILED; this is the backstop.
-    command: ["timeout", "--kill-after=5s", "1830s"].concat(Service.helperCommand(["pick-folder", FoamyI18n.t("Choose a repository folder"), FoamyI18n.t("Choose")]))
     stdout: StdioCollector {
       id: folderPickerOutput
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      var reply = Model.folderPickReply(exitCode, folderPickerOutput.text)
-      root.open()
-      if (Service.markUnavailable(exitCode))
-        root.settingsError = FoamyI18n.t(Service.operationError)
-      else if (reply.error === "NO_SESSION_BUS")
-        root.settingsError = FoamyI18n.t("The folder browser needs a session bus, and there is none. Enter a path instead.")
-      else if (reply.error === "PORTAL_UNAVAILABLE")
-        root.settingsError = FoamyI18n.t("No folder browser is running (xdg-desktop-portal). Enter a path instead.")
-      else if (reply.error)
-        root.settingsError = FoamyI18n.t("Couldn't open the folder browser. Enter a path instead.")
-      else if (reply.path && root.view)
-        root.view.setFolderPath(root.browsingRow, reply.path)
-      Qt.callLater(function () {
-        root.returningFromBrowser = false
-        root.browsingRow = -1
-      })
+      root.finishFolderPick(exitCode, folderPickerOutput.text)
     }
+    onRunningChanged: {
+      if (!running && root.folderPickActive)
+        root.finishFolderPick(-1, "")
+    }
+  }
+
+  Component.onDestruction: {
+    identityDeadline.stop()
+    folderPickerDeadline.stop()
+    trustQueue = []
+    identityCheck.activeGeneration = 0
+    identityCheck.repo = null
+    identityCheck.running = false
+    folderPickActive = false
+    folderPicker.running = false
   }
 
   implicitWidth: button.implicitWidth
@@ -330,12 +479,13 @@ Panel {
       GithubView {
         service: Service
         settings: prefs.effectiveSettings
+        queue: prefs
         opened: root.opened
         editingSettings: root.editingSettings
         saving: prefs.busy
         settingsError: root.pageError
         retryable: root.settingsError === "" && prefs.canRetry
-        browsing: folderPicker.running
+        browsing: root.folderPickActive || folderPicker.running
         foldersLocked: root.foldersLocked
         trustLocked: root.trustLocked
         onCloseRequestedByView: root.close()

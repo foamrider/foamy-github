@@ -1,4 +1,5 @@
 pragma Singleton
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -39,9 +40,7 @@ Item {
   property bool scheduledFetchPending: false
   // Keep message data so an in-flight operation follows language changes.
   property var actionMessages: []
-  readonly property string actionStatus: actionMessages.map(function (message) {
-    return message.count !== undefined ? FoamyI18n.tn(message.label, message.count) : root.tr(message.label, message.values)
-  }).join(" · ")
+  readonly property string actionStatus: Model.messageText(actionMessages, root.tr, FoamyI18n.tn)
   function setActionStatus(label, values) {
     actionMessages = label ? [
       {
@@ -50,14 +49,26 @@ Item {
       }
     ] : []
   }
-  property string operationError: ""
+  // The last push, pull, Pull all or fetch failure, or the missing helper,
+  // as message data like actionMessages, so a kept failure follows language
+  // changes too; a text that is no template has no values (see
+  // Model.messageText). It outlives the status refresh that follows it and
+  // goes when the next push, pull or fetch starts; a failed status check is
+  // the status's own error.
+  property var operationErrors: []
+  readonly property string operationError: Model.messageText(operationErrors, root.tr, FoamyI18n.tn)
   property bool watchFailed: false
   readonly property string watchError: !inotifyEnabled || !watchFailed ? "" : refreshIntervalSec > 0 ? "Live monitoring unavailable; using timed refresh." : "Live monitoring unavailable; automatic local refresh is disabled."
   property string watchDetail: ""
-  readonly property string lastError: operationError || (watchError ? watchError + (watchDetail ? " " + watchDetail : "") : "") || (totals.unavailableRepos > 0 ? "Some repository checks are incomplete. Open the affected repository in lazygit, then refresh." : "")
+  // The panel translates lastError as one catalog key, so what is not one
+  // is translated here: the kept failure, and the watcher's failure with its
+  // stop reason, before they are joined.
+  // A failed status check shows first, since no row is current while it
+  // lasts; a kept action failure shows again once a status check works.
+  readonly property string lastError: (status.ok === false ? String(status.error || "") : "") || operationError || (watchError ? root.tr(watchError) + (watchDetail ? " " + Model.watchDetailText(watchDetail, root.tr) : "") : "") || (totals.unavailableRepos > 0 ? "Some repository checks are incomplete. Open the affected repository in lazygit, then refresh." : "")
   property bool monitoring: false
   property bool watchRestartRequested: false
-  property string watchedFolders: ""
+  property Watcher watchProcess: null
   // Watcher retry backoff: 30 s doubling to 30 min; reset after a stable run.
   property int watchRetryMs: Model.WATCH_RETRY_MIN_MS
   property double watchStartedAt: 0
@@ -69,9 +80,15 @@ Item {
   // The native helper (bin/<arch>/foamy-github-helper). Exit 126/127: none
   // for this CPU; then it is never started again (no retry loop).
   readonly property string pluginDir: FoamyNative.localPath(Qt.resolvedUrl("."))
+  property var helperCommandOverride: []
   property bool helperUnavailable: false
+  property int nextRunId: 0
+  property bool statusPending: false
+  property int statusTimeoutMs: 120000
+  property int syncTimeoutMs: 300000
+  property int actionTimeoutMs: 90000
   function helperCommand(args) {
-    return FoamyNative.command(root.pluginDir, "foamy-github-helper", args)
+    return root.helperCommandOverride.length > 0 ? root.helperCommandOverride : FoamyNative.command(root.pluginDir, "foamy-github-helper", args)
   }
   function markUnavailable(exitCode) {
     if (!FoamyNative.unavailable(exitCode))
@@ -79,15 +96,17 @@ Item {
     if (!root.helperUnavailable)
       console.warn("foamy.github: the native helper isn't available for this CPU (exit", exitCode + ")")
     root.helperUnavailable = true
-    root.operationError = FoamyNative.UNAVAILABLE_TEXT
+    root.operationErrors = [
+      {
+        label: FoamyNative.UNAVAILABLE_TEXT
+      }
+    ]
     status = Model.unavailableStatus(status, FoamyNative.UNAVAILABLE_TEXT)
     return true
   }
   readonly property var repositoryFolders: preferences.repositoryFolders
   readonly property string folderArguments: JSON.stringify(repositoryFolders)
-  onFolderArgumentsChanged: Qt.callLater(function () {
-    root.restartWatcher(true)
-  })
+  onFolderArgumentsChanged: Qt.callLater(root.restartWatcher, true)
   // Per-repository trust: absolute paths whose own Git config runs in
   // automatic checks (the panel offers it for Git LFS repositories). The old
   // global switch stays honoured until the panel migrates it once.
@@ -106,9 +125,7 @@ Item {
       root.fetchRestartRequested = true
       syncProcess.running = false
     }
-    Qt.callLater(function () {
-      root.restartWatcher(true)
-    })
+    Qt.callLater(root.restartWatcher, true)
   }
   // The trust the running (or last) fetch was started with.
   property string fetchTrust: ""
@@ -128,13 +145,11 @@ Item {
   readonly property var totals: status.totals || Model.defaultStatus().totals
   readonly property var sync: status.sync || Model.defaultStatus().sync
   readonly property bool inotifyEnabled: preferences.inotifyEnabled
-  onInotifyEnabledChanged: Qt.callLater(function () {
-    root.restartWatcher(true)
-  })
+  onInotifyEnabledChanged: Qt.callLater(root.restartWatcher, true)
   // 0 turns timed refresh off.
   readonly property int refreshIntervalSec: preferences.refreshIntervalSec
   readonly property int fetchIntervalSec: preferences.fetchIntervalSec
-  readonly property bool busy: refreshing || syncing || repositoryActionRunning
+  readonly property bool busy: refreshing || syncing || repositoryActionRunning || pullingAll
   // A limited connectivity probe can still allow Git access; block offline/portal states.
   readonly property bool networkReady: Networking.connectivity === NetworkConnectivity.Full || Networking.connectivity === NetworkConnectivity.Limited
 
@@ -147,20 +162,39 @@ Item {
 
   onActiveChanged: {
     if (active) {
-      root.restartWatcher(true)
+      // Queued, after the settings the leader hands over (see restartWatcher).
+      Qt.callLater(root.restartWatcher, true)
       if (networkReady)
         networkReadyTimer.start()
       return
     }
     // The last bar instance went away (plugin disabled): stop every helper.
     networkReadyTimer.stop()
+    watchRefreshDeadline.stop()
+    statusDeadline.stop()
+    syncDeadline.stop()
+    actionDeadline.stop()
+    statusPending = false
+    scheduledFetchPending = false
+    fetchRestartRequested = false
+    watchRestartRequested = false
     pullAllQueue = []
     pullAllResult = null
-    watchProcess.running = false
+    if (watchProcess)
+      watchProcess.retire()
+    statusProcess.runId = 0
+    syncProcess.runId = 0
+    repositoryActionProcess.runId = 0
     statusProcess.running = false
     syncProcess.running = false
     repositoryActionProcess.running = false
     monitoring = false
+    refreshing = false
+    syncing = false
+    repositoryActionRunning = false
+    setActionStatus("")
+    // No failure may stay on the shared Service for the next bar.
+    operationErrors = []
   }
 
   // Popup opened: with live monitoring the rows are already current, so
@@ -170,15 +204,24 @@ Item {
       root.refresh()
   }
 
+  // Starts the watcher (without live monitoring, a status check), stopping
+  // a running one first. The Service turning active and a change of
+  // folders, trust or live monitoring all queue the same call,
+  // Qt.callLater(root.restartWatcher, true), which runs once per event-loop
+  // turn: at shell start the bar's first member makes the Service active
+  // before the leader hands over the settings, and those handlers fire for
+  // their first values too, so the watcher starts once, with the settings.
   function restartWatcher(resetBackoff) {
     if (!root.active || root.helperUnavailable)
       return
     if (resetBackoff)
       root.watchRetryMs = Model.WATCH_RETRY_MIN_MS
     root.monitoring = false
-    if (watchProcess.running) {
+    watchRetry.stop()
+    if (watchProcess) {
       root.watchRestartRequested = true
-      watchProcess.running = false
+      watchRefreshDeadline.stop()
+      watchProcess.retire()
       return
     }
     root.watchRestartRequested = false
@@ -188,29 +231,48 @@ Item {
       root.refresh()
       return
     }
-    root.watchedFolders = root.folderArguments
-    watchProcess.command = root.helperCommand(["watch"].concat(root.helperArguments()))
+    root.watchProcess = watchFactory.createObject(root, {
+      runId: ++root.nextRunId,
+      folders: root.folderArguments,
+      trust: root.trustArguments,
+      command: root.helperCommand(["watch"].concat(root.helperArguments()))
+    })
+    var watcher = root.watchProcess
     root.watchStartedAt = Date.now()
     root.watchStderr = ""
     root.refreshing = true
-    watchProcess.running = true
+    watchRefreshDeadline.restart()
+    watcher.running = true
+    if (!watcher.running)
+      root.finishWatch(watcher, -1)
   }
 
   function refresh() {
     if (!root.active || root.helperUnavailable)
       return
-    if (root.inotifyEnabled && root.monitoring && watchProcess.running) {
+    if (root.inotifyEnabled && root.monitoring && watchProcess && watchProcess.running) {
       root.refreshing = true
+      watchRefreshDeadline.restart()
       watchProcess.write("refresh\n")
       return
     }
-    if (statusProcess.running)
+    if (statusProcess.runId !== 0)
       return
-    refreshing = true
-    scannedFolders = folderArguments
-    scannedTrust = trustArguments
+    if (statusProcess.running) {
+      root.statusPending = true
+      return
+    }
+    var id = ++root.nextRunId
+    statusProcess.runId = id
+    root.statusPending = false
+    root.refreshing = true
+    root.scannedFolders = root.folderArguments
+    root.scannedTrust = root.trustArguments
+    statusDeadline.restart()
     statusProcess.command = helperCommand(["status"].concat(helperArguments()))
     statusProcess.running = true
+    if (!statusProcess.running && statusProcess.runId === id)
+      root.finishStatus(id, -1, "", "Repository status failed")
   }
 
   // "ok" when a fetch started, else why not: "unavailable" (no helper for
@@ -229,7 +291,7 @@ Item {
       scheduledFetchPending = false
       return
     }
-    if (root.refreshing || root.repositoryActionRunning) {
+    if (root.refreshing || root.repositoryActionRunning || root.pullingAll || syncProcess.running) {
       // Keep a timer collision or foreground action from dropping the fetch.
       scheduledFetchPending = true
       return
@@ -249,21 +311,26 @@ Item {
   function synchronize() {
     if (!root.active || root.helperUnavailable)
       return "unavailable"
-    if (root.busy)
+    if (root.busy || syncProcess.running)
       return "busy"
     if (!root.networkReady) {
       setActionStatus("Waiting for network…")
       actionMessageTimer.restart()
       return "offline"
     }
+    var id = ++root.nextRunId
+    syncProcess.runId = id
     syncing = true
-    operationError = ""
+    operationErrors = []
     // An earlier completion timer must not clear the new progress title.
     actionMessageTimer.stop()
     setActionStatus("Fetching repositories…")
     fetchTrust = trustArguments
+    syncDeadline.restart()
     syncProcess.command = helperCommand(["fetch"].concat(helperArguments()))
     syncProcess.running = true
+    if (!syncProcess.running && syncProcess.runId === id)
+      finishSync(id, -1, "", "Repository synchronization failed")
     return "ok"
   }
 
@@ -280,7 +347,7 @@ Item {
   // starts as the previous one exits, before its status refresh.
   readonly property var pullableRepos: Model.pullableRepos(repos)
   property var pullAllQueue: []
-  // { pulled, failures: [message] } while running
+  // { pulled, failures: [message data] } while running
   property var pullAllResult: null
   readonly property bool pullingAll: pullAllResult !== null
   function pullAll() {
@@ -314,20 +381,25 @@ Item {
         count: result.pulled
       }
     ] : []
-    operationError = result.failures.join(" · ")
+    operationErrors = result.failures
   }
 
   // `queued`: the next Pull all step, which may follow a status refresh the
   // previous step started (the helper's lock still keeps Git operations apart).
   function runRepositoryAction(mode, repo, queued) {
-    if ((queued ? root.repositoryActionRunning || root.syncing : root.busy) || !root.active || root.helperUnavailable || !repo || !repo.path || repo.complete !== true)
+    if ((queued ? root.repositoryActionRunning || root.syncing : root.busy) || repositoryActionProcess.running || !root.active || root.helperUnavailable || !repo || !repo.path || repo.complete !== true)
       return false
+    var id = ++root.nextRunId
+    repositoryActionProcess.runId = id
     repositoryActionRunning = true
-    operationError = ""
+    operationErrors = []
     actionMessageTimer.stop()
     setActionStatus(mode === "push" ? "Pushing %1…" : "Pulling %1…", [String(repo.label || repo.name || "repository")])
+    actionDeadline.restart()
     repositoryActionProcess.command = helperCommand([mode, String(repo.path)].concat(helperArguments()))
     repositoryActionProcess.running = true
+    if (!repositoryActionProcess.running && repositoryActionProcess.runId === id)
+      finishRepositoryAction(id, -1, "", "Repository action failed")
     return true
   }
 
@@ -339,12 +411,10 @@ Item {
     }
     status = next
     lastChecked = Date.now() / 1000
-    operationError = ""
     return true
   }
 
   function failStatus(message) {
-    operationError = message
     status = Model.unavailableStatus(status, message)
   }
 
@@ -369,60 +439,125 @@ Item {
     id: watchRetry
     interval: Model.WATCH_RETRY_MIN_MS
     repeat: false
-    onTriggered: if (root.active && root.inotifyEnabled && !watchProcess.running)
+    onTriggered: if (root.active && root.inotifyEnabled && !root.watchProcess)
       root.restartWatcher(false)
   }
 
-  Process {
-    id: watchProcess
+  Timer {
+    id: watchRefreshDeadline
+    interval: Math.max(1, root.statusTimeoutMs)
+    repeat: false
+    onTriggered: if (root.watchProcess)
+      root.watchProcess.expire()
+  }
+
+  function resumeWatcher() {
+    if (root.watchRestartRequested && !root.watchProcess)
+      root.restartWatcher()
+  }
+
+  function finishWatch(watcher, exitCode) {
+    if (watcher !== root.watchProcess)
+      return
+    var fallbackDetail = watcher.timedOut ? "Git inspection timed out. Open the repository in lazygit and retry." : "Filesystem watcher exited"
+    var ran = Date.now() - root.watchStartedAt
+    var retry = Model.watchRetry(root.watchRetryMs, ran)
+    root.watchProcess = null
+    watcher.destroy()
+    watchRefreshDeadline.stop()
+    root.monitoring = false
+    root.refreshing = false
+    if (root.watchRestartRequested) {
+      Qt.callLater(root.resumeWatcher)
+      return
+    }
+    if (!root.active)
+      return
+    if (root.markUnavailable(exitCode))
+      return
+    root.watchFailed = true
+    root.watchDetail = String(root.watchStderr || fallbackDetail || "Filesystem watcher exited").trim().slice(0, 240)
+    watchRetry.interval = retry.delay
+    root.watchRetryMs = retry.next
+    console.warn("foamy.github:", root.watchDetail, "(retrying in", Math.round(retry.delay / 1000), "s)")
+    if (root.inotifyEnabled)
+      watchRetry.restart()
+    root.refresh()
+    root.retryScheduledFetch()
+  }
+
+  // Let the native SIGTERM handler stop the Git groups it owns. Keep the
+  // job busy through its exit. A wedged helper gets one bounded grace period.
+  component HelperProcess: Process {
+    id: job
+    property int runId: 0
+    property bool timedOut: false
+    property Timer grace: Timer {
+      interval: 1000
+      onTriggered: if (job.running && job.timedOut)
+        job.signal(9)
+    }
+    onRunIdChanged: {
+      grace.stop()
+      timedOut = false
+    }
+    function expire() {
+      if (!running || runId === 0 || timedOut)
+        return
+      timedOut = true
+      grace.restart()
+      job.signal(15)
+    }
+  }
+
+  Component {
+    id: watchFactory
+    Watcher {}
+  }
+
+  component Watcher: HelperProcess {
+    id: watcher
+    property string folders
+    property string trust
+    property bool retired: false
     stdinEnabled: true
+    function retire() {
+      retired = true
+      running = false
+    }
+    function acceptsOutput() {
+      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && trust === root.trustArguments
+    }
     stdout: SplitParser {
       onRead: function (line) {
-        if (!root.inotifyEnabled || root.watchRestartRequested || root.watchedFolders !== root.folderArguments)
+        if (!watcher.acceptsOutput())
           return
         if (!root.applyStatus(line)) {
-          watchProcess.running = false
+          watcher.retire()
           return
         }
+        // Applying status emits signals that can unload or change settings.
+        if (!watcher.acceptsOutput())
+          return
+        watchRefreshDeadline.stop()
         root.monitoring = true
         root.watchFailed = false
         root.refreshing = false
         root.retryScheduledFetch()
       }
     }
-    // Chunks as they arrive (no split), so only watchStderrLimit is ever kept.
     stderr: SplitParser {
       splitMarker: ""
       onRead: function (data) {
-        if (root.watchStderr.length < root.watchStderrLimit)
+        if (watcher.acceptsOutput() && root.watchStderr.length < root.watchStderrLimit)
           root.watchStderr += String(data).slice(0, root.watchStderrLimit - root.watchStderr.length)
       }
     }
     onExited: function (exitCode) {
-      root.monitoring = false
-      root.refreshing = false
-      if (root.watchRestartRequested) {
-        Qt.callLater(function () {
-          root.restartWatcher()
-        })
-        return
-      }
-      if (!root.active)
-        return
-      if (root.markUnavailable(exitCode))
-        return
-      root.watchFailed = true
-      root.watchDetail = String(root.watchStderr || "Filesystem watcher exited").trim().slice(0, 240)
-      var ran = Date.now() - root.watchStartedAt
-      var retry = Model.watchRetry(root.watchRetryMs, ran)
-      watchRetry.interval = retry.delay
-      root.watchRetryMs = retry.next
-      console.warn("foamy.github:", root.watchDetail, "(retrying in", Math.round(retry.delay / 1000), "s)")
-      if (root.inotifyEnabled)
-        watchRetry.restart()
-      root.refresh()
-      root.retryScheduledFetch()
+      root.finishWatch(watcher, exitCode)
     }
+    onRunningChanged: if (!running)
+      root.finishWatch(watcher, -1)
   }
 
   Timer {
@@ -456,7 +591,45 @@ Item {
     onTriggered: root.setActionStatus("")
   }
 
-  Process {
+  Timer {
+    id: statusDeadline
+    interval: Math.max(1, root.statusTimeoutMs)
+    repeat: false
+    onTriggered: statusProcess.expire()
+  }
+
+  function finishStatus(id, exitCode, stdoutText, stderrText) {
+    if (id === 0 || id !== statusProcess.runId)
+      return
+    if (statusProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git inspection timed out. Open the repository in lazygit and retry."
+    }
+    statusProcess.runId = 0
+    statusDeadline.stop()
+    root.refreshing = false
+    // Stopped by the last bar's unload: nothing to show, and no error may
+    // stay on the shared Service for the next bar.
+    if (!root.active)
+      return
+    // Do not display a scan of the old folders or trust after settings change mid-scan.
+    if (root.scannedFolders !== root.folderArguments || root.scannedTrust !== root.trustArguments) {
+      root.refresh()
+      return
+    }
+    if (root.monitoring)
+      return
+    if (root.markUnavailable(exitCode))
+      return
+    if (exitCode === 0)
+      root.applyStatus(stdoutText)
+    else
+      root.failStatus(String(stderrText || "Repository status failed").trim().slice(0, 240))
+    root.retryScheduledFetch()
+  }
+
+  HelperProcess {
     id: statusProcess
     stdout: StdioCollector {
       id: statusOutput
@@ -467,29 +640,86 @@ Item {
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      root.refreshing = false
-      // Stopped by the last bar's unload: nothing to show, and no error may
-      // stay on the shared Service for the next bar.
-      if (!root.active)
+      root.finishStatus(statusProcess.runId, exitCode, statusOutput.text, statusError.text)
+    }
+    onRunningChanged: {
+      if (running)
         return
-      // Do not display a scan of the old folders or trust after settings change mid-scan.
-      if (root.scannedFolders !== root.folderArguments || root.scannedTrust !== root.trustArguments) {
-        root.refresh()
-        return
+      if (statusProcess.runId !== 0)
+        root.finishStatus(statusProcess.runId, -1, "", "Repository status failed")
+      if (root.statusPending && root.active && !root.helperUnavailable) {
+        root.statusPending = false
+        Qt.callLater(root.refresh)
       }
-      if (root.monitoring)
-        return
-      if (root.markUnavailable(exitCode))
-        return
-      if (exitCode === 0)
-        root.applyStatus(statusOutput.text)
-      else
-        root.failStatus(String(statusError.text || "Repository status failed").trim().slice(0, 240))
-      root.retryScheduledFetch()
     }
   }
 
-  Process {
+  Timer {
+    id: syncDeadline
+    interval: Math.max(1, root.syncTimeoutMs)
+    repeat: false
+    onTriggered: syncProcess.expire()
+  }
+
+  function finishSync(id, exitCode, stdoutText, stderrText) {
+    if (id === 0 || id !== syncProcess.runId)
+      return
+    if (syncProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git operation timed out. Check the repository in lazygit before retrying."
+    }
+    syncProcess.runId = 0
+    syncDeadline.stop()
+    root.syncing = false
+    var restart = root.fetchRestartRequested
+    var outcome = null
+    root.fetchRestartRequested = false
+    if (!root.active) {
+      root.setActionStatus("")
+      return
+    }
+    if (restart) {
+      // Stopped for a trust revocation: fetch again with the new trust once
+      // the status check the trust change started has finished.
+      root.setActionStatus("")
+      root.scheduledFetchPending = true
+      root.retryScheduledFetch()
+      return
+    }
+    if (root.markUnavailable(exitCode)) {
+      root.setActionStatus("")
+      return
+    }
+    outcome = Model.fetchOutcome(exitCode, stdoutText, stderrText)
+    if (outcome.status === "busy") {
+      root.setActionStatus(outcome.message || "Repository synchronization is already running")
+    } else if (outcome.status === "done") {
+      root.actionMessages = outcome.failed > 0 ? [
+        {
+          label: "%1 repositories failed to fetch",
+          values: [outcome.failed],
+          count: outcome.failed
+        }
+      ] : [
+        {
+          label: "Fetch complete",
+          values: []
+        }
+      ]
+    } else {
+      root.setActionStatus("")
+      root.operationErrors = [
+        {
+          label: outcome.message
+        }
+      ]
+    }
+    actionMessageTimer.restart()
+    root.refresh()
+  }
+
+  HelperProcess {
     id: syncProcess
     stdout: StdioCollector {
       id: syncOutput
@@ -500,51 +730,88 @@ Item {
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      root.syncing = false
-      var restart = root.fetchRestartRequested
-      root.fetchRestartRequested = false
-      if (!root.active) {
-        root.setActionStatus("")
+      root.finishSync(syncProcess.runId, exitCode, syncOutput.text, syncError.text)
+    }
+    onRunningChanged: {
+      if (running)
         return
-      }
-      if (restart) {
-        // Stopped for a trust revocation: fetch again with the new trust once
-        // the status check the trust change started has finished.
-        root.setActionStatus("")
-        root.scheduledFetchPending = true
-        root.retryScheduledFetch()
-        return
-      }
-      if (root.markUnavailable(exitCode)) {
-        root.setActionStatus("")
-        return
-      }
-      var outcome = Model.fetchOutcome(exitCode, syncOutput.text, syncError.text)
-      if (outcome.status === "busy") {
-        root.setActionStatus(outcome.message || "Repository synchronization is already running")
-      } else if (outcome.status === "done") {
-        root.actionMessages = outcome.failed > 0 ? [
-          {
-            label: "%1 repositories failed to fetch",
-            values: [outcome.failed],
-            count: outcome.failed
-          }
-        ] : [
-          {
-            label: "Fetch complete",
-            values: []
-          }
-        ]
-      } else {
-        root.setActionStatus("")
-        root.operationError = outcome.message
-      }
-      actionMessageTimer.restart()
-      root.refresh()
+      if (syncProcess.runId !== 0)
+        root.finishSync(syncProcess.runId, -1, "", "Repository synchronization failed")
+      root.retryScheduledFetch()
     }
   }
 
-  Process {
+  Timer {
+    id: actionDeadline
+    interval: Math.max(1, root.actionTimeoutMs)
+    repeat: false
+    onTriggered: repositoryActionProcess.expire()
+  }
+
+  function finishRepositoryAction(id, exitCode, stdoutText, stderrText) {
+    if (id === 0 || id !== repositoryActionProcess.runId)
+      return
+    if (repositoryActionProcess.timedOut) {
+      exitCode = -1
+      stdoutText = ""
+      stderrText = "Git operation timed out. Check the repository in lazygit before retrying."
+    }
+    repositoryActionProcess.runId = 0
+    actionDeadline.stop()
+    root.repositoryActionRunning = false
+    if (!root.active || root.markUnavailable(exitCode)) {
+      root.pullAllQueue = []
+      root.pullAllResult = null
+      root.setActionStatus("")
+      return
+    }
+    var result = null
+    var failure = null
+    var step = null
+    try {
+      if (String(stdoutText || "").trim() !== "")
+        result = JSON.parse(String(stdoutText))
+    } catch (e) {}
+    // The failure, if this is one: the reply's message, or without a reply
+    // the helper's stderr as it is.
+    failure = result ? Model.actionMessage(result, "Repository action failed") : {
+      label: String(stderrText || "Repository action failed").trim()
+    }
+    if (root.pullingAll) {
+      step = root.pullAllResult
+      if (result && result.ok)
+        step.pulled++
+      else
+        step.failures.push(failure)
+      root.pullAllResult = step
+      if (!repositoryActionProcess.running)
+        root.continuePullAll()
+      return
+    }
+    if (result && (result.ok || result.busy)) {
+      root.actionMessages = [Model.actionMessage(result, "Repository action complete")]
+      root.operationErrors = []
+    } else {
+      root.setActionStatus("")
+      root.operationErrors = [failure]
+    }
+    actionMessageTimer.restart()
+    root.refresh()
+    root.retryScheduledFetch()
+  }
+
+  function continuePullAll() {
+    if (!root.pullingAll || root.repositoryActionRunning || repositoryActionProcess.running)
+      return
+    root.pullNext()
+    if (root.pullingAll)
+      return
+    actionMessageTimer.restart()
+    root.refresh()
+    root.retryScheduledFetch()
+  }
+
+  HelperProcess {
     id: repositoryActionProcess
     stdout: StdioCollector {
       id: repositoryActionOutput
@@ -555,45 +822,15 @@ Item {
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      root.repositoryActionRunning = false
-      if (!root.active || root.markUnavailable(exitCode)) {
-        root.pullAllQueue = []
-        root.pullAllResult = null
-        root.setActionStatus("")
+      root.finishRepositoryAction(repositoryActionProcess.runId, exitCode, repositoryActionOutput.text, repositoryActionError.text)
+    }
+    onRunningChanged: {
+      if (running)
         return
-      }
-      var result = null
-      try {
-        result = JSON.parse(String(repositoryActionOutput.text || "{}"))
-      } catch (e) {}
-      if (root.pullingAll) {
-        var step = root.pullAllResult
-        if (result && result.ok)
-          step.pulled++
-        else
-          step.failures.push(result ? String(result.message || "Repository action failed") : String(repositoryActionError.text || "Repository action failed").trim())
-        root.pullAllResult = step
-        root.pullNext()
-        if (root.pullingAll)
-          return
-        actionMessageTimer.restart()
-        root.refresh()
-        root.retryScheduledFetch()
-        return
-      }
-      if (result && (result.ok || result.busy)) {
-        root.setActionStatus(String(result.message || "Repository action complete"))
-        root.operationError = ""
-      } else if (result) {
-        root.setActionStatus("")
-        root.operationError = String(result.message || "Repository action failed")
-      } else {
-        root.setActionStatus("")
-        root.operationError = String(repositoryActionError.text || "Repository action failed").trim()
-      }
-      actionMessageTimer.restart()
-      root.refresh()
-      root.retryScheduledFetch()
+      if (repositoryActionProcess.runId !== 0)
+        root.finishRepositoryAction(repositoryActionProcess.runId, -1, "", "Repository action failed")
+      if (root.pullingAll && !root.repositoryActionRunning)
+        Qt.callLater(root.continuePullAll)
     }
   }
 }

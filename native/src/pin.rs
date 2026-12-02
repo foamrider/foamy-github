@@ -10,7 +10,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -67,34 +67,6 @@ fn random_suffix() -> Vec<u8> {
         .iter()
         .map(|b| LETTERS[*b as usize % LETTERS.len()])
         .collect()
-}
-
-/// `tempfile.mkstemp(prefix=…, dir=…)` with `data` written: 0600, `O_EXCL`.
-pub fn private_file(directory: &[u8], prefix: &str, data: &[u8]) -> Result<Vec<u8>> {
-    for _ in 0..100 {
-        let path = [directory, b"/", prefix.as_bytes(), &random_suffix()].concat();
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(paths::os(&path))
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(data) {
-                    let _ = std::fs::remove_file(paths::os(&path));
-                    return Err(Error::os(error, Some(&path)));
-                }
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(Error::os(error, Some(&path))),
-        }
-    }
-    Err(Error::os(
-        std::io::Error::from_raw_os_error(libc::EEXIST),
-        Some(directory),
-    ))
 }
 
 // ---- sandboxes ----------------------------------------------------------------------
@@ -255,6 +227,12 @@ fn ssh_config_mounts() -> Result<Vec<OsString>> {
     ])
 }
 
+#[cfg(test)]
+pub(crate) fn test_directory(prefix: &str) -> PathBuf {
+    let owned = make_temp_dir(paths::bytes(&std::env::temp_dir()), prefix).unwrap();
+    paths::os(&owned).to_path_buf()
+}
+
 /// `tempfile.mkdtemp(prefix=…, dir=…)`: a new 0700 directory.
 fn make_temp_dir(directory: &[u8], prefix: &str) -> Result<Vec<u8>> {
     for _ in 0..100 {
@@ -396,24 +374,20 @@ pub fn repository_identity(repo: &[u8]) -> String {
 // ---- pins ----------------------------------------------------------------------------
 
 /// A repository's directories, opened once (see the module doc).
+#[derive(Clone)]
 pub struct Pin {
     /// (open directory, the path it is bound to); [0] is the worktree.
     binds: Vec<(Arc<OwnedFd>, Vec<u8>)>,
+    /// Whether the Git and common directories are bound writable (fetch and
+    /// trusted checks) or read-only (untrusted status, watch and identity).
+    writable_git: bool,
     pub identity: String,
-    /// Further bwrap mounts (option, source, destination), after the directories.
-    extra: Vec<(&'static str, Vec<u8>, Vec<u8>)>,
+    /// Frozen file contents and mount destinations, after the directory binds.
+    extra: Vec<(Arc<[u8]>, Vec<u8>)>,
+    /// Entries without mountpoints: directory index in binds and basename.
+    absent: Vec<(usize, &'static [u8])>,
     /// GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE: Git never rediscovers.
     env: Vec<(&'static str, Vec<u8>)>,
-    /// Private copies removed when this pin goes.
-    files: Vec<Vec<u8>>,
-}
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        for name in &self.files {
-            let _ = std::fs::remove_file(paths::os(name));
-        }
-    }
 }
 
 fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
@@ -452,20 +426,19 @@ pub fn read_at(dir: &OwnedFd, name: &[u8], limit: usize) -> Result<Option<Vec<u8
 /// Opens the worktree and its Git directories once and freezes how Git
 /// finds them; `None` without bubblewrap (callers then fail closed).
 pub fn pin_repository(repo: &[u8]) -> Result<Option<Pin>> {
+    pin_with(repo, true)
+}
+
+/// Like [`pin_repository`], with the Git and common directories bound
+/// read-only (`--ro-bind-fd`) for untrusted read-only commands.
+pub fn pin_readonly(repo: &[u8]) -> Result<Option<Pin>> {
+    pin_with(repo, false)
+}
+
+fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     if bwrap().is_none() {
         return Ok(None);
     }
-    let mut files: Vec<Vec<u8>> = Vec::new();
-    let result = pin_inner(repo, &mut files);
-    if result.is_err() {
-        for name in &files {
-            let _ = std::fs::remove_file(paths::os(name));
-        }
-    }
-    result.map(Some)
-}
-
-fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
     let mut opened: Vec<(Arc<OwnedFd>, Vec<u8>)> = Vec::new();
     let mut extra = Vec::new();
     let worktree = Arc::new(open_directory_at(None, repo)?);
@@ -487,17 +460,7 @@ fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
                 &pystr::strip_bytes(rest),
             )));
             let fd = open_directory_at(None, &git_path)?;
-            let cache = cache_dir()?;
-            files.push(private_file(
-                &private_dir(&cache, b"pins")?,
-                "frozen-",
-                &pointer,
-            )?);
-            extra.push((
-                "--ro-bind",
-                files.last().cloned().unwrap_or_default(),
-                paths::join(repo, b".git"),
-            ));
+            extra.push((Arc::from(pointer), paths::join(repo, b".git")));
             (fd, git_path)
         }
         Err(error) => return Err(error),
@@ -512,17 +475,7 @@ fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
         )));
         let common = Arc::new(open_directory_at(None, &common_path)?);
         opened.push((common, common_path.clone()));
-        let cache = cache_dir()?;
-        files.push(private_file(
-            &private_dir(&cache, b"pins")?,
-            "frozen-",
-            &commondir,
-        )?);
-        extra.push((
-            "--ro-bind",
-            files.last().cloned().unwrap_or_default(),
-            paths::join(&git_path, b"commondir"),
-        ));
+        extra.push((Arc::from(commondir), paths::join(&git_path, b"commondir")));
     }
     let identity = combined_identity(
         opened
@@ -535,23 +488,63 @@ fn pin_inner(repo: &[u8], files: &mut Vec<Vec<u8>>) -> Result<Pin> {
         ("GIT_COMMON_DIR", common_path),
         ("GIT_WORK_TREE", repo.to_vec()),
     ];
-    Ok(Pin {
+    Ok(Some(Pin {
         binds: opened,
+        writable_git,
         identity,
         extra,
         env,
-        files: std::mem::take(files),
-    })
+        absent: Vec::new(),
+    }))
 }
 
 impl Pin {
-    /// The Git directory's and the common directory's bound paths.
-    pub fn git_path(&self) -> &[u8] {
-        &self.binds[1].1
+    /// Overlay config in the exact directories bwrap will mount. A writable
+    /// common directory allows bwrap to create the main config mountpoint.
+    pub fn with_config(&self, data: Vec<u8>) -> Result<Pin> {
+        let mut overlay = self.clone();
+        let common = self.binds.len() - 1;
+        overlay.config_mount(common, b"config", data.into(), self.writable_git)?;
+        for index in 1..self.binds.len() {
+            overlay.config_mount(index, b"config.worktree", Arc::from([]), false)?;
+        }
+        Ok(overlay)
     }
 
-    pub fn common_path(&self) -> &[u8] {
-        &self.binds[self.binds.len() - 1].1
+    fn config_mount(
+        &mut self,
+        index: usize,
+        name: &'static [u8],
+        data: Arc<[u8]>,
+        create: bool,
+    ) -> Result<()> {
+        if self.entry_exists(index, name)? || create {
+            self.extra
+                .push((data, paths::join(&self.binds[index].1, name)));
+        } else {
+            self.absent.push((index, name));
+        }
+        Ok(())
+    }
+
+    fn entry_exists(&self, index: usize, name: &[u8]) -> Result<bool> {
+        let (dir, path) = &self.binds[index];
+        match rustix::fs::statat(dir, paths::os(name), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(errno) => Err(Error::os(errno, Some(&paths::join(path, name)))),
+        }
+    }
+
+    pub fn verify_absent(&self) -> Result<()> {
+        for &(index, name) in &self.absent {
+            if self.entry_exists(index, name)? {
+                return Err(Error::inspection(
+                    "The repository changed during the check. Try Refresh again.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The open Git and common directories (each once).
@@ -569,8 +562,8 @@ impl Pin {
 
     /// Directory binds, ancestors first (a later bind of a parent would hide
     /// an earlier child, e.g. <common>/worktrees/<name> below <common>). The
-    /// worktree is bound read-only; the Git and common directories are the
-    /// only writable places in the namespace.
+    /// worktree is always bound read-only; the Git and common directories are
+    /// writable only when `writable_git` is set.
     pub fn mounts(&self) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
         mounts(
             &self
@@ -578,11 +571,13 @@ impl Pin {
                 .iter()
                 .map(|(fd, path)| (fd.as_raw_fd(), path.clone()))
                 .collect::<Vec<_>>(),
+            self.writable_git,
         )
     }
 
     /// `bwrap <namespace> <ssh copy> <binds> <files> --`.
-    pub fn prefix(&self) -> Result<Vec<OsString>> {
+    pub fn prefix(&self, data_files: &mut Vec<File>) -> Result<Vec<OsString>> {
+        self.verify_absent()?;
         let bwrap = bwrap().ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
         let mut argv = bwrap.argv::<[&str; 0], &str>([]);
         argv.extend(ssh_config_mounts()?);
@@ -591,10 +586,21 @@ impl Pin {
             argv.push(fd.to_string().into());
             argv.push(OsString::from_vec(path));
         }
-        for (option, source, destination) in &self.extra {
-            argv.push((*option).into());
-            argv.push(OsString::from_vec(source.clone()));
-            argv.push(OsString::from_vec(destination.clone()));
+        // Each bwrap consumes its own descriptor from offset zero. The kernel
+        // releases it at close, including on SIGKILL and failed launches.
+        for (data, destination) in &self.extra {
+            let fd = rustix::fs::memfd_create("foamy-git", rustix::fs::MemfdFlags::CLOEXEC)?;
+            let mut file = File::from(fd);
+            file.write_all(data).at(destination)?;
+            file.rewind().at(destination)?;
+            argv.extend([
+                "--perms".into(),
+                "0600".into(),
+                "--ro-bind-data".into(),
+                file.as_raw_fd().to_string().into(),
+                OsString::from_vec(destination.clone()),
+            ]);
+            data_files.push(file);
         }
         argv.push("--".into());
         Ok(argv)
@@ -614,27 +620,25 @@ impl Pin {
             .collect()
     }
 
-    /// This pin with more read-only file mounts; the copy owns no files.
-    pub fn with_extra(&self, more: Vec<(&'static str, Vec<u8>, Vec<u8>)>) -> Pin {
-        let mut extra = self.extra.clone();
-        extra.extend(more);
+    /// A view of this pin whose Git and common directories are also read-only.
+    pub fn read_only(&self) -> Pin {
         Pin {
-            binds: self.binds.clone(),
-            identity: self.identity.clone(),
-            extra,
-            env: self.env.clone(),
-            files: Vec::new(),
+            writable_git: false,
+            ..self.clone()
         }
     }
 }
 
-fn mounts(binds: &[(RawFd, Vec<u8>)]) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
+fn mounts(
+    binds: &[(RawFd, Vec<u8>)],
+    writable_git: bool,
+) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
     let mut entries: Vec<(&'static str, RawFd, Vec<u8>)> = binds
         .iter()
         .enumerate()
         .map(|(index, (fd, path))| {
             (
-                if index == 0 {
+                if index == 0 || !writable_git {
                     "--ro-bind-fd"
                 } else {
                     "--bind-fd"
@@ -664,7 +668,7 @@ pub fn current_identity(path: &[u8]) -> String {
     if path.first() != Some(&b'/') {
         return String::new();
     }
-    match pin_repository(&paths::realpath(path)) {
+    match pin_readonly(&paths::realpath(path)) {
         Ok(Some(pin)) => pin.identity.clone(),
         _ => String::new(),
     }
@@ -675,20 +679,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mounts_are_ancestor_first() {
+    fn mounts_are_ancestor_first_and_respect_read_only_mode() {
         let binds = vec![
             (10, b"/r/wt".to_vec()),
             (11, b"/r/main/.git/worktrees/wt".to_vec()),
             (12, b"/r/main/.git".to_vec()),
         ];
-        let entries = mounts(&binds).unwrap();
+        let entries = mounts(&binds, true).unwrap();
         let order: Vec<&[u8]> = entries.iter().map(|entry| entry.2.as_slice()).collect();
         assert_eq!(
             order,
             [&b"/r/wt"[..], b"/r/main/.git", b"/r/main/.git/worktrees/wt"]
         );
         assert_eq!(entries[0].0, "--ro-bind-fd");
+        assert_eq!(entries[1].0, "--bind-fd");
         assert_eq!(entries[2].0, "--bind-fd");
+        let ro_entries = mounts(&binds, false).unwrap();
+        assert!(
+            ro_entries.iter().all(|entry| entry.0 == "--ro-bind-fd"),
+            "read-only pins must mount worktree, commondir and gitdir with --ro-bind-fd"
+        );
     }
 
     #[test]
@@ -702,14 +712,56 @@ mod tests {
     }
 
     #[test]
-    fn identity_of_a_directory_has_a_birth_time_here() {
-        let dir = std::env::temp_dir();
-        let identity = directory_identity(None, paths::bytes(&dir));
-        let fd = open_directory_at(None, paths::bytes(&dir)).unwrap();
-        // tmpfs and btrfs record birth times; the fd and the path agree.
-        if !identity.is_empty() {
-            assert_eq!(identity, directory_identity(Some(&fd), b""));
-            assert!(identity.split(':').nth(2).unwrap().parse::<u128>().unwrap() > 0);
+    fn hostile_files_read_as_nothing_and_never_block() {
+        // Untrusted repositories choose what `.gitattributes`, `.lfsconfig`,
+        // the `.git` pointer and `commondir` are: a FIFO must not stop the
+        // scan, and an endless file must not fill memory.
+        let dir = test_directory("foamy-github-read-");
+        std::fs::write(dir.join("file"), b"0123456789").unwrap();
+        std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
+        rustix::fs::mkfifoat(CWD, dir.join("fifo"), Mode::RUSR | Mode::WUSR).unwrap();
+        let base = paths::bytes(&dir).to_vec();
+        // On its own thread: an open without O_NONBLOCK waits for a writer
+        // forever, and the test must fail, not hang.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let at = |name: &str| [&base[..], b"/", name.as_bytes()].concat();
+            let fd = open_directory_at(None, &base).unwrap();
+            let _ = done.send((
+                [
+                    read_bounded(&at("file"), 4),
+                    read_bounded(&at("file"), 64),
+                    read_bounded(&at("link"), 64),
+                    read_bounded(&at("fifo"), 64),
+                    read_bounded(&at("missing"), 64),
+                    read_bounded(b"/dev/zero", 64),
+                ],
+                read_at(&fd, b"file", 4).unwrap(),
+                read_at(&fd, b"missing", 4).unwrap(),
+                read_at(&fd, b"link", 4).is_err(),
+                read_at(&fd, b"fifo", 4).is_err(),
+            ));
+        });
+        let (bounded, file, missing, link_refused, fifo_refused) =
+            match wait.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(results) => results,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("reading a FIFO blocked"),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("the reader thread panicked (see above)")
+                }
+            };
+        assert_eq!(bounded[0], b"0123");
+        assert_eq!(bounded[1], b"0123456789");
+        for (name, data) in ["link", "fifo", "missing", "/dev/zero"]
+            .iter()
+            .zip(&bounded[2..])
+        {
+            assert!(data.is_empty(), "{name}");
         }
+        assert_eq!(file.as_deref(), Some(&b"0123"[..]));
+        assert_eq!(missing, None);
+        assert!(link_refused, "read_at followed a symlink");
+        assert!(fifo_refused, "read_at read a FIFO");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

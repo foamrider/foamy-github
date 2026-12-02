@@ -84,7 +84,8 @@ class RepositoryFoldersTest(HelperTest):
                 self.assertEqual(set(actual), expected | {str(direct)})
 
     def test_rejects_invalid_depth_and_merges_duplicate_depths(self):
-        for depth in [None, True, -1, 6, 1.5, "2"]:
+        # A whole-number float is still not an integer depth.
+        for depth in [None, True, -1, 6, 1.5, 1.0, "2"]:
             with self.subTest(depth=depth):
                 result = self.run_helper("status", "--folders-json", json.dumps([{"path": "/tmp", "depth": depth}]))
                 self.assertEqual(
@@ -94,6 +95,9 @@ class RepositoryFoldersTest(HelperTest):
             '[{"path":"/tmp/foamy-github-absent","depth":1},{"path":"/tmp/foamy-github-absent","depth":3}]'
         )
         self.assertEqual(payload["folders"], [{"path": "/tmp/foamy-github-absent", "depth": 3}])
+        # The panel checks the trimmed path but passes the stored text; the helper strips it.
+        _code, payload = self.fetch('[" /tmp/foamy-github-absent ", {"path": "/tmp/foamy-github-absent", "depth": 4}]')
+        self.assertEqual(payload["folders"], [{"path": "/tmp/foamy-github-absent", "depth": 4}])
 
     def test_actions_reject_repository_outside_configured_folders(self):
         selected = self.repository("selected")
@@ -140,12 +144,29 @@ class RepositoryFoldersTest(HelperTest):
     def test_unreadable_cache_reads_as_defaults(self):
         state = self.root / "cache/foamy-github/sync-state.json"
         state.parent.mkdir(parents=True)
-        for content in ("not json", "[]", '{"failures": 3}'):
+
+        def refuse(constant):
+            raise ValueError(f"{constant} in the status line: JSON.parse refuses it")
+
+        # NaN, Infinity and a number too large for a float are not JSON that
+        # the panel can read: a file with one is invalid as a whole.
+        for content in (
+            "not json",
+            "[]",
+            '{"failures": 3}',
+            '{"lastSuccess": 5, "note": NaN}',
+            '{"lastSuccess": 5, "lastAttempt": Infinity}',
+            '{"lastSuccess": 5, "mode": -Infinity}',
+            '{"lastSuccess": 5, "lastAttempt": 1e400}',
+        ):
             with self.subTest(content=content):
                 state.write_text(content)
-                sync = self.status([])["sync"]
+                result = self.run_helper("status", *self.options([]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sync = json.loads(result.stdout, parse_constant=refuse)["sync"]
                 self.assertTrue(sync["stale"])
                 self.assertEqual(sync["failures"], [])
+                self.assertEqual(sync["lastSuccess"], 0)
 
 
 if __name__ == "__main__":

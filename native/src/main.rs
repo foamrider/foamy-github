@@ -40,12 +40,17 @@
 //!   (null when unknown), dirtyCount, affected, complete, error, usesLfs,
 //!   trusted, identity, syncError`; rows needing attention first, then by
 //!   label. One repository's failure is its row's `error` (`complete:
-//!   false`), never the scan's. Exit 0.
+//!   false`), never the scan's. `failures` and `failedRepos` hold only the
+//!   cached fetch failures of repositories in `repos`. Exit 0.
 //! - `fetch`: `{"ok", "lastAttempt", "lastSuccess", "mode": "fetch",
 //!   "folders", "failures": [{path, name, label, ok: false, operation,
 //!   attempts, message}…]}`, also written to the cache; exit 0 when nothing
 //!   failed, else 1.
-//! - `push`/`pull REPOSITORY`: `{"ok", ["operation"], "message"}`; exit 0 on ok.
+//! - `push`/`pull REPOSITORY`: `{"ok", ["operation"], "message", ["key",
+//!   "values", ["count"]]}`; exit 0 on ok. `message` is English. A text that
+//!   names the repository or a commit count also comes as `key`, its fixed
+//!   English text with `%1`, `%2` holes (a catalog key), and `values`, which
+//!   fill them in order; `count`, when present, picks the plural form.
 //! - busy (another fetch/push/pull holds `sync.lock`): `{"ok": false, "busy":
 //!   true, "message"}`, exit 0.
 //! - `identity PATH`: the pinned identity of the repository there now, or an
@@ -62,24 +67,26 @@
 //! - Bad settings, the repository/scan/watch limits, an oversized cache or
 //!   summary: the message on stderr, exit 1, nothing on stdout.
 //! - SIGTERM/SIGINT/SIGHUP: every running Git process group is killed, the
-//!   `syncing` marker removed, exit 128 + signal. A panic exits 101.
+//!   `syncing` marker removed, exit 128 +
+//!   signal; the failures a stop causes never reach `sync-state.json`. A
+//!   panic exits 101.
 //!
 //! # Files (in `$XDG_CACHE_HOME/foamy-github`, default `~/.cache/foamy-github`)
 //!
 //! `sync-state.json` (the last fetch, atomic, 0600; read with an 8 MiB and
 //! 256-failure limit), `syncing` (the pid of a running fetch/push/pull;
-//! stale markers are removed), `sync.lock` (`flock`, non-blocking),
-//! `pins/frozen-*` and `overlay/config-*` (0600 private copies mounted
-//! into the namespace, removed after each check), and the ssh_config.d copy
-//! in `$XDG_RUNTIME_DIR/foamy-github-ssh/ssh_config.d-*` (removed at exit).
+//! stale markers are removed), `sync.lock` (`flock`, non-blocking), and
+//! the ssh_config.d copy in `$XDG_RUNTIME_DIR/foamy-github-ssh/ssh_config.d-*`
+//! (removed at exit). Frozen config and worktree pointers use anonymous
+//! descriptors for each bubblewrap command.
 //!
 //! # Child processes (the same tools and argv as the Python helper)
 //!
 //! `git [-c core.fsmonitor=false -c core.untrackedCache=false -c
 //! core.hooksPath=/dev/null] -C <repo> …`: `config --show-scope --includes
 //! --list -z`, `symbolic-ref --quiet --short HEAD`, `for-each-ref
-//! --format=%(upstream:short) -- refs/heads/<b>`, `rev-parse --verify
-//! --short HEAD`, `rev-list --count --left-right <u>...HEAD`, `status
+//! --format=%(upstream)%00%(upstream:short) -- refs/heads/<b>`, `rev-parse
+//! --verify --short HEAD`, `rev-list --count --left-right <refs/…>...HEAD`, `status
 //! --porcelain=v1 -z --untracked-files=normal --ignore-submodules=dirty`,
 //! `ls-files --others --ignored --exclude-standard --directory -z`,
 //! `rev-parse --path-format=absolute --git-dir|--git-common-dir`, `remote
@@ -98,7 +105,8 @@
 //! - bubblewrap (`bwrap` from PATH, probed with `-- true`): `--ro-bind / /
 //!   --dev /dev --unshare-pid --proc /proc --unshare-ipc --unshare-uts
 //!   --die-with-parent`, the ssh_config.d copy, the pinned directories
-//!   (`--ro-bind-fd` worktree, `--bind-fd` Git dirs) and frozen files, `--`;
+//!   (`--ro-bind-fd` worktree, `--ro-bind-fd` Git dirs for untrusted reads and
+//!   `--bind-fd` for fetch and trusted checks) and frozen files, `--`;
 //! - Landlock (probed: `git --version` must run, `/bin/sh -c 'exit 0'` must
 //!   not): untrusted read commands may execute only Git and its ELF
 //!   interpreter. Inside bubblewrap this helper restricts itself and then
@@ -258,7 +266,7 @@ fn trust_of(parsed: &Arguments) -> Result<Trust, Error> {
 fn main() -> ExitCode {
     foamy_helper::process::exit_on_panic(101);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match args.first().map(|arg| arg.as_bytes()) {
+    let code = match args.first().map(|arg| arg.as_bytes()) {
         Some(b"exec-only") => exec_only(&args[1..]),
         Some(b"watch") => watch_main(&args[1..]),
         Some(b"pick-folder") => foamy_helper::json::run(
@@ -266,7 +274,9 @@ fn main() -> ExitCode {
             foamy_helper::json::error_reply,
         ),
         _ => status_main(&args),
-    }
+    };
+    git::wait_if_terminating();
+    code
 }
 
 fn status_main(args: &[OsString]) -> ExitCode {

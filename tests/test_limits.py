@@ -7,7 +7,7 @@ import subprocess
 import time
 import unittest
 
-from blackbox import HelperTest, command, needs_bwrap
+from blackbox import HelperTest, assert_cataloged, command, needs_bwrap
 
 # A fake Git that answers the read path like an unborn repository without
 # upstream; `status` (and any other subcommand named in the test) runs the
@@ -137,6 +137,8 @@ class GitLimitsTest(HelperTest):
         self.assertLess(time.monotonic() - started, 30)
         self.assertFalse(row["complete"])
         self.assertIn("timed out", row["error"])
+        # The row shows the timeout translated.
+        assert_cataloged(self, row["error"])
         descendant = int(pidfile.read_text())
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -148,17 +150,38 @@ class GitLimitsTest(HelperTest):
         os.kill(descendant, signal.SIGKILL)
         self.fail("a descendant holding Git's pipes outlived the deadline")
 
+    def test_git_that_closes_its_pipes_but_runs_on_times_out(self):
+        # Its output has ended, so the helper waits for its exit, until the
+        # deadline. Without bubblewrap: in the namespace bwrap holds the
+        # pipes open, and the wait for output times out as above.
+        self.without_bwrap()
+        self.script("if name == 'symbolic-ref':\n  os.close(1)\n  os.close(2)\n  time.sleep(60)")
+        started = time.monotonic()
+        row, _ = self.run_status()
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertFalse(row["complete"])
+        self.assertIn("timed out", row["error"])
+        assert_cataloged(self, row["error"])
+
     def test_success_does_not_kill_detached_background_work(self):
         # A push (run without a namespace) may leave background work behind.
         marker = self.root / "background-completed"
         self.script(
-            f"if name == 'for-each-ref':\n  print('origin/main')\n  sys.exit(0)\n"
+            f"if name == 'for-each-ref':\n  os.write(1, b'refs/remotes/origin/main\\0origin/main\\n')\n  sys.exit(0)\n"
             "if name == 'rev-list':\n  print('0\\t1')\n  sys.exit(0)\n"
             f"if name == 'push':\n  if os.fork() == 0:\n    os.close(1)\n    os.close(2)\n    time.sleep(.1)\n"
             f"    open({str(marker)!r}, 'w').close()\n  sys.exit(0)"
         )
         code, result = self.action("push", self.repo, [{"path": str(self.repo), "depth": 0}])
-        self.assertEqual((code, result), (0, {"ok": True, "operation": "push", "message": "Pushed 1 commit for repo"}))
+        pushed = {
+            "ok": True,
+            "operation": "push",
+            "message": "Pushed 1 commit for repo",
+            "key": "Pushed %1 commits for %2",
+            "values": [1, "repo"],
+            "count": 1,
+        }
+        self.assertEqual((code, result), (0, pushed))
         deadline = time.monotonic() + 2
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -209,6 +232,8 @@ class GitLimitsTest(HelperTest):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(result.stdout, b"")
+                # The warning line shows it translated: stderr without surrounding space is the key.
+                assert_cataloged(self, result.stderr.decode().strip())
 
 
 class RealGitLimitsTest(HelperTest):
@@ -255,6 +280,41 @@ class RealGitLimitsTest(HelperTest):
         self.repo_git("update-ref", "-d", "refs/heads/upstream")
         self.assertFalse(self.row(self.repo)["complete"])
 
+    def test_totals_count_ahead_behind_and_changed_repositories(self):
+        # The bar's counts and the IPC status totals come from these eight keys.
+        projects = self.root / "projects"
+        ahead = self.init_repo(projects / "ahead")
+        self.git("branch", "up", cwd=ahead)
+        self.git("branch", "--set-upstream-to=up", cwd=ahead)
+        self.git("commit", "--allow-empty", "-m", "one", cwd=ahead)
+        self.git("commit", "--allow-empty", "-m", "two", cwd=ahead)
+        # Only empty commits, so that moving main back leaves the work tree clean.
+        behind = self.init_repo(projects / "behind")
+        self.git("branch", "up", cwd=behind)
+        self.git("branch", "--set-upstream-to=up", cwd=behind)
+        self.git("commit", "--allow-empty", "-m", "two", cwd=behind)
+        self.git("update-ref", "refs/heads/up", "HEAD", cwd=behind)
+        self.git("update-ref", "refs/heads/main", "HEAD~1", cwd=behind)
+        dirty = self.init_repo(projects / "dirty")
+        (dirty / "file.txt").write_text("changed\n")
+        (dirty / "new.txt").write_text("new\n")
+        self.init_repo(projects / "clean")
+        payload = self.status([{"path": str(projects), "depth": 1}])
+        self.assertEqual(
+            payload["totals"],
+            {
+                "aheadRepos": 1,
+                "behindRepos": 1,
+                "dirtyRepos": 1,
+                "failedRepos": 0,
+                "aheadCommits": 2,
+                "behindCommits": 1,
+                "dirtyFiles": 2,
+                "unavailableRepos": 0,
+            },
+        )
+        self.assertEqual((payload["repoCount"], payload["affectedCount"]), (4, 3))
+
     def test_repository_and_traversal_limits_do_not_return_partial_success(self):
         many = self.root / "many"
         for index in range(257):
@@ -263,6 +323,8 @@ class RealGitLimitsTest(HelperTest):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"Repository limit (256) reached", result.stderr)
         self.assertEqual(result.stdout, b"")
+        # The warning line shows it translated: stderr without surrounding space is the key.
+        assert_cataloged(self, result.stderr.decode().strip())
         big = self.root / "big"
         big.mkdir()
         for index in range(100001):
@@ -270,6 +332,7 @@ class RealGitLimitsTest(HelperTest):
         result = self.run_helper("status", "--folders-json", json.dumps([{"path": str(big), "depth": 1}]))
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"Folder scan limit reached", result.stderr)
+        assert_cataloged(self, result.stderr.decode().strip())
 
     def test_directory_watch_budget_is_explicit(self):
         for index in range(8200):

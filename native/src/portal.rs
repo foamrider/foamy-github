@@ -358,7 +358,6 @@ mod tests {
     use super::*;
     use crate::dbus::{Reader, Wire};
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
 
     /// A fresh private directory under the system temp dir, removed on drop.
@@ -366,17 +365,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            use std::os::unix::fs::PermissionsExt;
-            static COUNT: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "foamy-portal-{tag}-{}-{}",
-                std::process::id(),
-                COUNT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir(&path).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Scratch(path)
+            Scratch(crate::pin::test_directory(&format!("foamy-portal-{tag}-")))
         }
 
         fn path(&self, rel: &str) -> PathBuf {

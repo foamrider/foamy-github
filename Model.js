@@ -33,7 +33,8 @@ function parseStatus(raw) {
   if (text === "") return failedStatus("No repository status received")
   try {
     var parsed = JSON.parse(text)
-    if (!parsed || typeof parsed !== "object") return failedStatus("Invalid repository status")
+    // The helper's status is always an object with ok: true; anything else is not one.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.ok !== true) return failedStatus("Invalid repository status")
     var fallback = defaultStatus()
     parsed.totals = Object.assign({}, fallback.totals, parsed.totals || {})
     parsed.repos = Array.isArray(parsed.repos) ? parsed.repos : []
@@ -178,6 +179,35 @@ function fetchOutcome(exitCode, stdout, stderr) {
   return { status: "error", message: detail || "Repository synchronization failed", failed: 0, exitCode: exitCode }
 }
 
+// A push or pull reply as message data ({label, values, count}): its `key`
+// and `values` when the text names the repository or a commit count
+// (`count` picks the plural form), else its English `message`, which is a
+// catalog key or Git's own text, with no values. A key, values or count of
+// the wrong shape or size falls back to the message.
+function actionMessage(result, fallback) {
+  var values = result && Array.isArray(result.values) ? result.values : null
+  var keyed = !!values && typeof result.key === "string" && result.key !== "" && result.key.length <= 4096
+    && values.length <= 8 && values.every(function(value) {
+      return (typeof value === "string" && value.length <= 4096) || Number.isSafeInteger(value)
+    })
+    && (result.count === undefined || (Number.isSafeInteger(result.count) && result.count >= 0))
+  if (!keyed) return { label: String(result && result.message || fallback) }
+  var message = { label: result.key, values: values }
+  if (result.count !== undefined) message.count = result.count
+  return message
+}
+
+// Message data as one text in the panel's language: each label translated
+// with its values (a plural one for its count), joined with " · ". A label
+// with no values gets none, not an empty list: the kit fills a "{name}" hole
+// from any values it is given, and a list has "length" and "constructor",
+// so a path in Git's own text would change.
+function messageText(messages, tr, tn) {
+  return messages.map(function(message) {
+    return message.count !== undefined ? tn(message.label, message.count, message.values) : tr(message.label, message.values)
+  }).join(" · ")
+}
+
 // The trusted list with `repo` (its path and identity) added or removed.
 function withTrust(list, repo, trusted) {
   var out = (list || []).filter(function(entry) { return entry.path !== repo.path })
@@ -225,7 +255,7 @@ function repositoryMeta(repo, tr, tn) {
   tr = tr || translate
   tn = tn || plural
   if (!repo) return ""
-  if (repo.complete === false) return tr("Status unavailable") + " · " + String(repo.error || "")
+  if (repo.complete === false) return tr("Status unavailable") + " · " + tr(String(repo.error || ""))
   var parts = []
   var branch = String(repo.branch || tr("detached"))
   parts.push(branch)
@@ -233,6 +263,18 @@ function repositoryMeta(repo, tr, tn) {
   if (repo.behind > 0) parts.push("↓" + tn("%1 commits", repo.behind))
   if (repo.dirtyCount > 0) parts.push(tr("%1 changed", [repo.dirtyCount]))
   return parts.join(" · ")
+}
+
+// The watcher's stderr when it stops: this prefix, then the reason. Without
+// stderr it is the Service's own "Filesystem watcher exited". A fixed text is
+// a catalog key; any other text (an OS error) shows as it is.
+var WATCH_STOPPED = "Filesystem monitoring stopped: "
+
+function watchDetailText(detail, tr) {
+  tr = tr || translate
+  var text = String(detail || "")
+  if (text.indexOf(WATCH_STOPPED) !== 0) return tr(text)
+  return tr("Filesystem monitoring stopped: %1", [tr(text.slice(WATCH_STOPPED.length))])
 }
 
 // Filesystem watcher retry: 30 s, doubling to 30 min while it keeps failing
@@ -310,6 +352,7 @@ if (typeof module !== "undefined") {
     unavailableStatus: unavailableStatus,
     relativeTime: relativeTime,
     repositoryMeta: repositoryMeta,
+    watchDetailText: watchDetailText,
     watchRetry: watchRetry,
     displayedRepos: displayedRepos,
     canPull: canPull,
@@ -320,6 +363,8 @@ if (typeof module !== "undefined") {
     trustRevoked: trustRevoked,
     trustBase: trustBase,
     fetchOutcome: fetchOutcome,
+    actionMessage: actionMessage,
+    messageText: messageText,
     lfsRepos: lfsRepos,
     validTrustedList: validTrustedList,
     syncErrorText: syncErrorText

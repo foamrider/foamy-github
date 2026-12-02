@@ -96,6 +96,24 @@ class WatcherTest(HelperTest):
         (folder / "tracked.txt").write_text("edit")
         self.assertEqual(self.changed()["totals"]["dirtyRepos"], 1)
 
+    def test_a_tree_deeper_than_the_path_limit_is_skipped_not_fatal(self):
+        # Paths of 4096 bytes and more can't be listed or watched by name
+        # (ENAMETOOLONG); that one deep tree must not end live monitoring.
+        repo = self.repository("one")
+        name = "d" * 250
+        fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for _ in range(20):  # each level relative to the last: the whole path is too long for mkdir
+                os.mkdir(name, dir_fd=fd)
+                deeper = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = deeper
+        finally:
+            os.close(fd)
+        self.assertEqual(self.start()["repoCount"], 1)
+        (repo / "tracked.txt").write_text("changed\n")
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 1)
+
     def test_staging_commit_and_branch_change_are_detected(self):
         repo = self.repository("one")
         self.start()
@@ -173,11 +191,20 @@ class WatcherTest(HelperTest):
         )
 
     def test_bad_arguments_stop_with_a_message(self):
-        for args in ([], ["--folders-json", "[1]"], ["--folders-json", "[]", "--trusted-json", "{}"]):
+        # The service shows this stderr as the warning's detail, and treats any
+        # exit other than 126/127 as a monitoring failure (not a missing helper).
+        stopped = b"Filesystem monitoring stopped: "
+        for args, code, start, text in (
+            ([], 2, b"usage: ", b"--folders-json"),
+            (["--folders-json", "[1]"], 1, stopped, b"absolute path"),
+            (["--folders-json", "[]", "--trusted-json", "{}"], 1, stopped, b"Trusted repositories must be"),
+        ):
             with self.subTest(args=args):
                 result = self.run_helper("watch", *args)
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stdout, b"")
+                self.assertTrue(result.stderr.startswith(start), result.stderr)
+                self.assertIn(text, result.stderr)
 
 
 if __name__ == "__main__":

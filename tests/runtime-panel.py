@@ -5,15 +5,21 @@ offscreen Quickshell against a host shell, through foamy-kit's harness.
   python3 tests/runtime-panel.py
 
 Checks: it loads without errors; one Service and one leader for three
-instances; the popup body builds on open with the GithubView; the inline
-error row renders; Refresh sits in the footer, after Pull all and Settings
-in the cursor order; the watcher helper runs (temp HOME, no folders, no network
-beyond what Git would do for zero repositories); IPC status answers from the
-leader. Requires ~/GitHub/Personal/foamy-kit (or FOAMY_KIT).
+instances; the popup body builds on open with the GithubView; the keys move
+the cursor from Settings to the footer's Refresh (no Pull all with nothing
+to pull) and open Settings; each paste failure the kit lists in
+kit/i18n-texts.json reaches the Panel in the panel's language (Norwegian,
+switched live); a folder edit and a trust edit reach the Panel and the bar;
+the popup closed on Settings and opened again closes on Esc (a real key
+press); the folder chooser (the helper's pick-folder on the run's private
+bus, where no portal runs) releases the popup and comes back to Settings
+with its error. Temp HOME, no folders, no network.
+Requires ~/GitHub/Personal/foamy-kit (or FOAMY_KIT).
 
 Runs on Omarchy 4.5: the installed /usr/share/omarchy/shell, or the tree in
 FOAMY_HOST_45."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -26,7 +32,9 @@ import harness  # noqa: E402
 PLUGIN = Path(__file__).resolve().parents[1]
 SHELL = r"""
 import QtQuick
+import QtTest
 import Quickshell
+import Quickshell.Io
 import "harness"
 import "plugin/kit" as Kit
 import "plugin" as Plugin
@@ -34,6 +42,7 @@ import "plugin" as Plugin
 ShellRoot {
   id: shell
   property var panels: []
+  property string folderBefore: ""
   property int checks: 0
   function check(ok, what) { checks++; if (!ok) console.log("FOAMY FAIL " + what) }
   function collect(item, test, out) {
@@ -44,12 +53,28 @@ ShellRoot {
     for (var i = 0; i < kids.length; i++) collect(kids[i], test, out)
     return out
   }
+  // Whether the item that has the keys in panel's popup window is `ancestor`
+  // or inside it.
+  function keysIn(panel, ancestor) {
+    var body = panel.popup.bodyItem
+    var window = body ? body.Window.window : null
+    for (var at = window ? window.activeFocusItem : null; at; at = at.parent)
+      if (at === ancestor) return true
+    return false
+  }
+  function settingsPage(view) { return collect(view, function(item) { return item.backTarget !== undefined })[0] }
 
   FloatingWindow {
     implicitWidth: 1920; implicitHeight: 1080
+    // The screen the popups draw into, so an open popup has this window's keys.
+    ScreenSim {}
     Item { id: host; width: 1920; height: 1080 }
+    Item { TestEvent { id: ev } }
   }
   Component { id: barComponent; MockBar { barSize: 34 } }
+  FileView { id: language; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
+  // The kit's paste errors (English) and their Norwegian catalog entries.
+  readonly property var pasteErrors: @PASTE_ERRORS@
 
   Component.onCompleted: {
     var component = Qt.createComponent(Qt.resolvedUrl("plugin/Panel.qml"))
@@ -73,15 +98,26 @@ ShellRoot {
     // The first complete scan arrived and the legacy trust was migrated.
     function() {
       var saves = panels[0].bar.saved
-      return panels[1].popup.bodyItem !== null && Plugin.Service.lastChecked > 0
+      return panels[1].popup.bodyItem !== null && Plugin.Service.lastChecked > 0 && !Plugin.Service.busy
         && saves.length > 0 && saves[saves.length - 1].settings.trustRepositoryConfig === false
     },
     function() { return panels[1].editingSettings && !panels[1].prefs.busy },
+    function() { return Kit.FoamyI18n.language === "no" },
+    function() { return Kit.FoamyI18n.language === "en" },
     // Both identity checks ended; the destroyed leader left.
     function() {
       return JSON.stringify(panels[1].bar.saved).indexOf("@IDENT@") >= 0
         && panels[2].settingsError !== "" && Kit.FoamyShared.memberCount("github") === 2
     },
+    // Settings shows again, and its page has the keys (the view focuses Back).
+    function() {
+      var view = panels[1].popup.bodyItem
+      return panels[1].editingSettings && view !== null && shell.keysIn(panels[1], shell.settingsPage(view))
+    },
+    // Opened again after it closed on Settings: the host gave the body the keys.
+    function() { return panels[1].popup.open && shell.keysIn(panels[1], panels[1].popup.bodyItem) },
+    // Back from the folder chooser, with its answer.
+    function() { return panels[1].opened && !panels[1].returningFromBrowser && panels[1].settingsError !== "" },
     function() { return !Plugin.Service.active }
   ]
   QtObject {
@@ -113,46 +149,78 @@ ShellRoot {
         var view = panels[1].popup.bodyItem
         check(view !== null && view.service === Plugin.Service, "body built on open")
         check(panels[0].popup.bodyItem === null, "other monitors stay lazy")
-        check(Plugin.Service.lastChecked > 0 || Plugin.Service.refreshing, "status arrived from the watcher")
-        // Refresh lives in the footer (count, freshness, refresh), not in the
-        // header (which holds Pull all, only while something can be pulled);
-        // the cursor walks rows, then Pull all (when shown), Settings and Refresh.
-        var footers = collect(view, function(item) { return item.objectName === "githubFooter" })
-        check(footers.length === 1 && footers[0].showRefresh && footers[0].refreshButton.objectName === "foamyFooterRefresh", "footer with refresh")
-        check(footers.length === 1 && footers[0].source === "0 repositories", "footer leads with the repository count")
-        var bands = collect(view, function(item) { return item.trailing !== undefined && item.settingsHasCursor !== undefined })
-        check(bands.length > 0 && bands.every(function(band) {
-          return collect(band, function(item) { return item.iconName === "refresh-cw" }).length === 0
-        }), "no refresh in the header")
-        var pullAll = collect(view, function(item) { return item.objectName === "pullAllAction" })
-        check(pullAll.length === 1 && pullAll[0].iconName === "arrow-down-to-line", "Pull all in the header")
-        check(view.pullableCount === 0 && !view.showPullAll && !pullAll[0].visible, "Pull all hidden with nothing to pull")
-        check(view.pullAllStop === -1 && view.settingsStop === view.stops.count
-          && view.refreshStop === view.settingsStop + 1, "cursor without Pull all: rows, Settings, Refresh")
+        var footer = collect(view, function(item) { return item.objectName === "githubFooter" })[0]
+        check(footer !== undefined && footer.source === "0 repositories", "footer leads with the repository count")
+        var band = collect(view, function(item) { return item.trailing !== undefined && item.settingsHasCursor !== undefined })[0]
+        var pullAll = collect(view, function(item) { return item.objectName === "pullAllAction" })[0]
+        // The keys the host sends: with no rows and nothing to pull, Down
+        // goes to Settings in the header, then to Refresh in the footer.
+        var pullAllHadCursor = false
+        view.moveRequested(0, 1)
+        pullAllHadCursor = pullAllHadCursor || pullAll.hasCursor
+        check(band.settingsHasCursor && !footer.refreshHasCursor, "Down: Settings is the first stop")
+        view.moveRequested(0, 1)
+        pullAllHadCursor = pullAllHadCursor || pullAll.hasCursor
+        check(footer.refreshHasCursor && !band.settingsHasCursor, "Down: the footer's Refresh follows Settings")
+        view.moveRequested(0, 1)
+        check(footer.refreshHasCursor, "Refresh is the last stop")
+        check(!pullAll.actionEnabled && !pullAllHadCursor, "Pull all is off and no stop with nothing to pull")
+        // Enter on Refresh asks for a fetch; the harness has no network, so none runs.
+        view.activateRequested()
+        check(view.statusTitle === "Waiting for network…" && !Plugin.Service.syncing,
+          "Enter on Refresh waits for the network: " + view.statusTitle)
         // Legacy global trust migrates once after the first complete scan, in
         // both live-monitoring and timed-polling mode.
         var leaderSaves = panels[0].bar.saved
         check(leaderSaves.length > 0 && leaderSaves[leaderSaves.length - 1].settings.trustRepositoryConfig === false,
               "legacy trust migrated (" + (Plugin.Service.inotifyEnabled ? "live monitoring" : "polling") + ")")
-        panels[1].openSettings()
+        // Up and Enter on Settings open it (step 2 waits for that).
+        view.moveRequested(0, -1)
+        check(band.settingsHasCursor, "Up: back on Settings")
+        view.activateRequested()
       } else if (n === 2) {
         check(panels[1].editingSettings, "settings open")
+        // Step 3 checks the paste errors in Norwegian.
+        language.setText("no\n")
+      } else if (n === 3) {
         var view1 = panels[1].popup.bodyItem
-        view1.settingsErrorReported("Clipboard too large")
-        check(view1.settingsError === "Clipboard too large", "paste error reaches the view through the Panel")
-        panels[1].settingsError = ""
-        check(view1.settingsError === "", "settingsError binding survives a paste error")
+        // A paste error of the folder field reaches the Panel, which owns
+        // settingsError, in the panel's language; clearing it there leaves
+        // the page's binding intact.
+        var field = collect(view1, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0]
+        for (var english in shell.pasteErrors) {
+          var shown = shell.pasteErrors[english]
+          field.pasteError = english
+          check(shown !== english && panels[1].settingsError === shown && view1.settingsError === shown,
+            "a paste error reaches the Panel and the page in Norwegian: " + view1.settingsError)
+          panels[1].settingsError = ""
+          check(view1.settingsError === "", "settingsError binding survives a paste error")
+          field.pasteError = ""
+        }
+        // The rest runs in English (step 4).
+        language.setText("en\n")
+      } else if (n === 4) {
+        var view1 = panels[1].popup.bodyItem
         var bar1 = panels[1].bar
-        panels[1].save("fetchIntervalSec", 300)
         panels[1].save("fetchIntervalSec", 1800)
-        check(panels[1].prefs.value("fetchIntervalSec") === 1800, "newest edit wins through FoamyPrefsQueue")
         check(bar1.saved.length > 0 && bar1.saved[bar1.saved.length - 1].settings.fetchIntervalSec === 1800, "saved inline")
-        panels[1].saveFolders([{ path: "relative", depth: 2 }])
-        check(view1.settingsError !== "", "invalid folders are reported, not saved")
-        panels[1].saveFolders([{ path: "~/GitHub", depth: 3 }])
-        check(JSON.stringify(bar1.saved[bar1.saved.length - 1].settings.repositoryFolders) === JSON.stringify([{ path: "~/GitHub", depth: 3 }]), "folders saved as an array")
-        check(Plugin.Service.helperArguments().indexOf(Plugin.Service.legacyTrustAll ? "--trust-repository-config" : "--trusted-json") >= 0, "helpers get the trust arguments")
-        check(view1.lfsRepositories.length === 0, "no Git LFS section without LFS repositories")
+        // A folder edit goes from the view to the Panel through a `var`
+        // signal argument, which Qt 6.12 hands over as a sequence wrapper.
+        var savedBefore = bar1.saved.length
+        view1.setFolderPath(0, "relative")
+        check(panels[1].settingsError === "Use an absolute path or ~/ for every folder." && bar1.saved.length === savedBefore,
+          "a relative folder is reported, not saved: " + panels[1].settingsError)
+        view1.setFolderPath(0, "~/GitHub")
+        var folders = bar1.saved[bar1.saved.length - 1].settings.repositoryFolders
+        check(bar1.saved.length === savedBefore + 1 && Array.isArray(folders) && JSON.stringify(folders) === JSON.stringify([{ path: "~/GitHub", depth: 2 }]),
+          "an edited folder is saved as an array: " + panels[1].settingsError + " " + JSON.stringify(folders))
+        // The helpers get the folders and exactly one form of trust.
+        var args = Plugin.Service.helperArguments()
+        var listAt = args.indexOf("--trusted-json"), legacyAt = args.indexOf("--trust-repository-config")
+        check(args[0] === "--folders-json" && args[1] === Plugin.Service.folderArguments && (listAt >= 0) !== (legacyAt >= 0)
+          && (Plugin.Service.legacyTrustAll ? legacyAt === args.length - 1
+              : JSON.stringify(JSON.parse(args[listAt + 1])) === JSON.stringify(Plugin.Service.trustedRepositories)),
+          "helpers get the folders and the trust: " + JSON.stringify(args))
         // Trust edits queued behind an in-flight save compose (Codex: the
         // second edit used to undo the first): untrust A, then B.
         var prefs1 = panels[1].prefs
@@ -169,7 +237,7 @@ ShellRoot {
         panels[2].setTrusted({ path: "@REPO@", identity: "9:9:9|9:9:9" }, true)
         panels[1].close()
         panels[0].destroy()
-      } else if (n === 3) {
+      } else if (n === 5) {
         var saved1 = panels[1].bar.saved
         check(saved1.length > 0 && JSON.stringify(saved1[saved1.length - 1].settings.trustedRepositories).indexOf("@IDENT@") >= 0,
               "trust saved after re-verifying the identity")
@@ -179,10 +247,26 @@ ShellRoot {
         check(!panels[1].opened && !panels[1].editingSettings, "settings reset when the popup closes")
         panels[1].openSettings()
         check(panels[1].opened && panels[1].editingSettings, "openSettings() on a closed popup lands on Settings")
-        panels[1].returningFromBrowser = true
+      } else if (n === 6) {
+        // The popup closes on Settings and opens again (step 7: Esc closes it).
         panels[1].close()
-        check(panels[1].editingSettings, "folder browser round trip keeps Settings")
-        panels[1].returningFromBrowser = false
+        check(!panels[1].editingSettings, "closing the popup leaves Settings")
+        panels[1].open()
+      } else if (n === 7) {
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        check(!panels[1].opened, "Esc closes the popup that was closed on Settings")
+        panels[1].openSettings()
+        // The folder chooser: the popup is released while the helper's
+        // pick-folder runs, then reopens on Settings with its answer.
+        var view3 = panels[1].popup.bodyItem
+        shell.folderBefore = collect(view3, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0].text
+        view3.browseRequested(0)
+        check(!panels[1].opened, "the popup is released for the folder chooser")
+      } else if (n === 8) {
+        check(panels[1].editingSettings, "the folder chooser round trip keeps Settings")
+        check(panels[1].settingsError === "@PICK_ERROR@", "the chooser's error is shown: " + panels[1].settingsError)
+        var row = collect(panels[1].popup.bodyItem, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0]
+        check(row.text === shell.folderBefore, "the folder row is unchanged: " + row.text)
         panels[1].close()
 
         check(Kit.FoamyShared.memberCount("github") === 2, "leader left")
@@ -219,11 +303,76 @@ TRUST_IDENTITY = subprocess.run(
 ).stdout.strip()
 SHELL = SHELL.replace("@REPO@", TRUST_REPO).replace("@IDENT@", TRUST_IDENTITY)
 
+# The texts the kit's SafeTextField sets as pasteError: FoamyClipboard's
+# paste failures in the kit's list of the texts it hands the plugin to
+# translate, with the entries the Norwegian catalog gives them. A text the
+# kit rewords has no entry yet, so it shows in English and the check fails.
+NORWEGIAN = json.loads((PLUGIN / "i18n" / "no.json").read_text())
+KIT_TEXTS = json.loads((PLUGIN / "kit" / "i18n-texts.json").read_text())
+PASTE_ERRORS = {
+    entry["text"]: NORWEGIAN.get(entry["text"], entry["text"])
+    for entry in KIT_TEXTS
+    if entry["component"] == "FoamyClipboard"
+}
+# Without texts the paste step would check nothing.
+if not PASTE_ERRORS:
+    sys.exit("runtime-panel: kit/i18n-texts.json lists no FoamyClipboard text")
+SHELL = SHELL.replace("@PASTE_ERRORS@", json.dumps(PASTE_ERRORS))
+
+# Without bubblewrap the identity is empty, and every trust check would
+# match "" and pass with nothing trusted.
+if not TRUST_IDENTITY:
+    print("runtime-panel: helper identity is empty (bubblewrap missing?); the trust checks cannot run")
+    sys.exit(1)
+
+# The helper's pick-folder runs for real against the run's private session
+# bus, which has no portal; without dbus-daemon the harness leaves a dead
+# address.
+DBUS_DAEMON = shutil.which("dbus-daemon")
+if DBUS_DAEMON:
+    SHELL = SHELL.replace("@PICK_ERROR@", "No folder browser is running (xdg-desktop-portal). Enter a path instead.")
+else:
+    SHELL = SHELL.replace(
+        "@PICK_ERROR@", "The folder browser needs a session bus, and there is none. Enter a path instead."
+    )
+
+
+def private_bus(run):
+    """Whether the run's session bus and runtime directory are its own (not
+    the caller's), and the bus socket's path."""
+    address = run.env["DBUS_SESSION_BUS_ADDRESS"]
+    runtime = Path(run.env["XDG_RUNTIME_DIR"])
+    path = Path(address.removeprefix("unix:path=")) if address.startswith("unix:path=") else None
+    return (
+        address != os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        and path is not None
+        and any(path.is_relative_to(root) for root in (run.base, run.sockets))
+        and runtime.is_relative_to(run.sockets)
+    ), path
+
+
 for host in harness.available_hosts(what="runtime-panel"):
     for mode in ("true", "false"):  # inotifyEnabled: live monitoring, then timed polling
-        run = harness.Run(
-            host, SHELL.replace("@INOTIFY@", mode), plugin=PLUGIN, prefix=f"foamy-github-runtime-{host}-"
-        ).run(timeout=60)
+        run = harness.Run(host, SHELL.replace("@INOTIFY@", mode), plugin=PLUGIN, prefix=f"foamy-github-runtime-{host}-")
+        # The folder chooser must never reach the desktop's bus: the address
+        # and the runtime directory are the run's own, before and after its
+        # bus starts.
+        if not private_bus(run)[0]:
+            sys.exit(f"runtime-panel: the run's session bus is {run.env['DBUS_SESSION_BUS_ADDRESS']}, not its own")
+        run.start_buses()
+        private, socket = private_bus(run)
+        if not private or (DBUS_DAEMON and not socket.is_socket()):
+            run.stop()
+            sys.exit(
+                f"runtime-panel: the session bus is {run.env['DBUS_SESSION_BUS_ADDRESS']} with XDG_RUNTIME_DIR "
+                f"{run.env['XDG_RUNTIME_DIR']}, not a running bus of the run's own"
+            )
+        try:
+            run.start()
+            run.wait(60)
+        finally:
+            run.stop()
+        run.ok = "FOAMY DONE" in run.log and not run.failures()
         checks = [line for line in run.log.splitlines() if "FOAMY CHECKS" in line]
         # Any QML warning from the plugin's own files fails the run too.
         warnings = [

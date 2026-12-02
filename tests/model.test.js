@@ -23,14 +23,6 @@ test('folder rows reject empty paths, relative paths, invalid depths and oversiz
   assert.match(Model.parseFolderRows(Array(33).fill('/tmp')).error, /32/)
 })
 
-test('the list settings validate with the folder and trust rules and report their messages', () => {
-  const field = key => Model.listFields.find(f => f.key === key)
-  assert.equal(field('repositoryFolders').validate([{path:'~/Projects',depth:2}, '/srv']), true)
-  assert.match(field('repositoryFolders').validate([{path:'Projects',depth:2}]), /absolute path/)
-  assert.equal(field('trustedRepositories').validate([{path:'/r/a',identity:'1:1:1'}]), true)
-  assert.match(field('trustedRepositories').validate(['/r/a']), /absolute paths/)
-})
-
 test('unavailable repositories stay visible and cannot reuse old safety checks', () => {
   const before = {...Model.defaultStatus(), repos:[{path:'/repo', label:'repo', complete:true,
     ahead:1, behind:2, dirtyCount:3, affected:true}]}
@@ -44,13 +36,35 @@ test('unavailable repositories stay visible and cannot reuse old safety checks',
 })
 
 test('status parser rejects oversized messages, repository lists and invalid rows', () => {
-  assert.equal(Model.parseStatus('x'.repeat(8 * 1024 * 1024 + 1)).ok, false)
-  assert.equal(Model.parseStatus(JSON.stringify({ok:true, repos:Array(257).fill({})})).ok, false)
-  assert.equal(Model.parseStatus(JSON.stringify({ok:true, repos:[{complete:true}]})).ok, false)
   const row = {path:'/repo', name:'repo', owner:'projects', label:'repo', branch:'main', upstream:'',
     ahead:0, behind:0, dirtyCount:0, complete:false, affected:true, error:'Timeout'}
-  assert.equal(Model.parseStatus(JSON.stringify({ok:true, repos:[row]})).ok, true)
-  assert.equal(Model.parseStatus(JSON.stringify({ok:true, repos:[{...row, dirtyCount:-1}]})).ok, false)
+  const status = repos => JSON.stringify({ok:true, repos})
+  const cases = [
+    ['a valid row', status([row]), true],
+    ['over 8 MiB', 'x'.repeat(8 * 1024 * 1024 + 1), false],
+    ['257 repositories', status(Array(257).fill(row)), false],
+    ['a row without its fields', status([{complete:true}]), false],
+    ['a negative count', status([{...row, dirtyCount:-1}]), false],
+    ['a text field over 4096 characters', status([{...row, label:'x'.repeat(4097)}]), false],
+    ['a text field that is not a string', status([{...row, branch:5}]), false],
+    ['an unsafe count', status([{...row, ahead:2 ** 53}]), false],
+    ['a fractional count', status([{...row, behind:1.5}]), false],
+    ['a number', '5', false],
+    ['null', 'null', false],
+    ['an array', '[]', false],
+    ['an object without ok', '{}', false],
+    ['ok that is not true', JSON.stringify({ok:1, repos:[row]}), false],
+    ['ok false', JSON.stringify({ok:false, repos:[row]}), false],
+  ]
+  for (const [label, raw, accepted] of cases) {
+    const result = Model.parseStatus(raw)
+    if (accepted) assert.equal(result.ok, true, label)
+    else {
+      // A rejected status says why.
+      assert.equal(result.ok, false, label)
+      assert.ok(typeof result.error === 'string' && result.error !== '', label)
+    }
+  }
 })
 
 test('watcher retries back off from 30 seconds to 30 minutes and reset after a stable run', () => {
@@ -151,6 +165,37 @@ test('fetch helper output is validated before reporting', () => {
   assert.deepEqual(Model.fetchOutcome(1, JSON.stringify({ok: false, failures: [{}, {}]}), ''), {status: 'done', message: '', failed: 2})
   assert.equal(Model.fetchOutcome(0, JSON.stringify({ok: true, failures: []}), '').failed, 0)
   assert.equal(Model.fetchOutcome(0, JSON.stringify({busy: true, message: 'x'}), '').status, 'busy')
+  // Output that is not a fetch report is never "Fetch complete".
+  assert.equal(Model.fetchOutcome(0, '[]', '').status, 'error')
+  assert.equal(Model.fetchOutcome(0, '{"ok":true}', '').status, 'error')
+  // The warning line gets at most 240 characters of stderr.
+  assert.equal(Model.fetchOutcome(1, '', 'e'.repeat(300)).message.length, 240)
+})
+
+test('a push or pull reply gives its key and values, else its message', () => {
+  const pushed = {ok: true, operation: 'push', message: 'Pushed 2 commits for site', key: 'Pushed %1 commits for %2', values: [2, 'site'], count: 2}
+  assert.deepEqual(Model.actionMessage(pushed, 'x'), {label: 'Pushed %1 commits for %2', values: [2, 'site'], count: 2})
+  const refused = {ok: false, message: 'site has no upstream branch', key: '%1 has no upstream branch', values: ['site']}
+  assert.deepEqual(Model.actionMessage(refused, 'x'), {label: '%1 has no upstream branch', values: ['site']})
+  assert.deepEqual(Model.actionMessage({...refused, values: Array(8).fill('x'.repeat(4096))}, 'x').label, '%1 has no upstream branch')
+  // No key (an older helper, Git's own error) or no message: no values.
+  assert.deepEqual(Model.actionMessage({ok: false, message: 'fatal: origin is gone'}, 'x'), {label: 'fatal: origin is gone'})
+  assert.deepEqual(Model.actionMessage({ok: false}, 'Repository action failed'), {label: 'Repository action failed'})
+  // A key, values or count of the wrong shape or size: the English message.
+  const cases = [
+    ['a key that is not a string', {key: 5}],
+    ['an empty key', {key: ''}],
+    ['a key over 4096 characters', {key: 'x'.repeat(4097)}],
+    ['values that are not a list', {values: 'site'}],
+    ['an object among the values', {values: [{}, 'site']}],
+    ['a fraction among the values', {values: [1.5, 'site']}],
+    ['nine values', {values: Array(9).fill('site')}],
+    ['a value over 4096 characters', {values: [2, 'x'.repeat(4097)]}],
+    ['a count that is not a number', {count: '2'}],
+    ['a negative count', {count: -1}],
+  ]
+  for (const [what, change] of cases)
+    assert.deepEqual(Model.actionMessage({...pushed, ...change}, 'x'), {label: 'Pushed 2 commits for site'}, what)
 })
 
 test('the pick-folder reply gives a path, a cancel or an error code', () => {
@@ -165,17 +210,6 @@ test('the pick-folder reply gives a path, a cancel or an error code', () => {
   assert.deepEqual(Model.folderPickReply(0, '{"ok":true,"path":"Code"}'), {error: 'FAILED'})
   assert.deepEqual(Model.folderPickReply(1, '{"ok":false,"code":"<b>x</b>"}'), {error: 'FAILED'})
   assert.deepEqual(Model.folderPickReply(1, '{"ok":true,"path":"/a"}'), {error: 'FAILED'})
-})
-
-test('the folder browser is the helper\'s pick-folder, under a timeout, with no picker script', () => {
-  const fs = require('node:fs')
-  const path = require('node:path')
-  const panel = fs.readFileSync(path.join(__dirname, '../Panel.qml'), 'utf8')
-  assert.match(panel, /\["timeout", "--kill-after=5s", "1830s"\]\.concat\(Service\.helperCommand\(\["pick-folder",/)
-  assert.match(panel, /Model\.folderPickReply\(exitCode, folderPickerOutput\.text\)/)
-  assert.doesNotMatch(panel, /folder-picker\.sh|FolderPicker\.qml|GITHUB_FOLDER|"bash"/)
-  for (const gone of ['folder-picker.sh', 'FolderPicker.qml'])
-    assert.equal(fs.existsSync(path.join(__dirname, '..', gone)), false, gone)
 })
 
 test('a trust change is a revocation only when an entry the job had is gone', () => {

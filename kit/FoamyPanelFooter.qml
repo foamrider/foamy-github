@@ -1,7 +1,8 @@
-// foamy-kit 0.9.0 7098c25cb64d565c9cb175f41e3cb326cc40655eb2888f1f15997d2add20b556 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.1 3c8589427db724d6a550d8b3918f4aae9e7beb2b604256bfd8e6d18a7ef91ac5 — do not edit; change foamy-kit and run sync
 import QtQuick
 import qs.Commons as Commons
 import qs.Ui
+import "FoamyText.js" as FoamyText
 
 // The popup footer: a hairline, then the source or a leading action on the
 // reading start and, on the end, the freshness line and the refresh button
@@ -19,10 +20,14 @@ import qs.Ui
 //   }
 //
 // Leading items (the default property) replace `source`. The status is one
-// line, bodySmall, secondary (`statusError` paints it urgent); it elides
+// line, bodySmall, secondary (`statusError` paints it in the error colour,
+// readable on the popup surface); it elides
 // and, if `statusTooltip` is set, shows that short hint on hover.
 // `statusClickable` makes it a link (statusClicked). The refresh button
 // spins while `refreshing` and is inert then; `showRefresh: false` hides it.
+// `cursorByKeys: cursor.byKeys` gives it the keys' accent border while it
+// has the cursor, also while inert (FoamyAction's `cursorByKeys`; set a
+// leading action's own).
 // No horizontal padding of its own: place it in the padded body, or set
 // `horizontalPadding` when the body runs edge to edge. The row sits
 // `spacing` under the hairline and `spacing` above the footer's bottom, so it
@@ -39,6 +44,8 @@ Column {
   property bool refreshing: false
   property bool refreshEnabled: true
   property bool refreshHasCursor: false
+  // The keys moved the cursor (FoamyCursor.byKeys): the refresh button's.
+  property bool cursorByKeys: false
   property string refreshTooltip: refreshing ? FoamyI18n.t("Refreshing…") : FoamyI18n.t("Refresh")
   property bool divider: true
   property real horizontalPadding: 0
@@ -98,7 +105,7 @@ Column {
       textFormat: Text.PlainText
       elide: Text.ElideRight
       horizontalAlignment: Text.AlignRight
-      color: root.statusError ? Commons.Color.urgent : FoamyPalette.secondaryText
+      color: root.statusError ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.secondaryText
       font.family: FoamyStyle.fontFamily
       font.pixelSize: FoamyStyle.font.bodySmall
       font.underline: root.statusClickable && statusMouse.containsMouse
@@ -113,9 +120,25 @@ Column {
           root.statusClicked()
       }
       PanelToolTip {
+        id: statusTip
         visible: statusMouse.containsMouse && root.statusTooltip !== ""
-        text: root.statusTooltip
+        // The host's tooltip is as wide as its text and wraps only under a cap,
+        // so a long label or path would cover the whole popup. Capped through
+        // implicitWidth, which the tooltip centers itself by (as the host does).
+        implicitWidth: Math.min(implicitContentWidth + leftPadding + rightPadding, Commons.Style.space(320))
+        // The caller's text may be app text with no length bound (a path, an
+        // error's detail): 3 lines of 200 characters keep an ordinary path whole
+        // and the wrapped tooltip a few lines high, with a visible "…" beyond.
+        text: FoamyText.cap(root.statusTooltip, 3, 200)
         fontFamily: FoamyStyle.fontFamily
+
+        // The host's text wraps at word boundaries only, so a name typed
+        // without spaces would run past the capped width.
+        Binding {
+          target: statusTip.contentItem
+          property: "wrapMode"
+          value: Text.Wrap
+        }
       }
     }
     FoamyAction {
@@ -130,6 +153,7 @@ Column {
       actionEnabled: root.refreshEnabled && !root.refreshing
       spinning: root.refreshing
       hasCursor: root.refreshHasCursor
+      cursorByKeys: root.cursorByKeys
       onClicked: root.refreshClicked()
       onHoveredChanged: root.refreshHovered(hovered)
     }

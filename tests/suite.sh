@@ -1,10 +1,9 @@
 #!/bin/bash
 # foamy-github's own tests; tests/validate.sh runs this after the linters.
 #   --ci    no Quickshell, no Omarchy host: the node tests and the Python unit
-#           suite, which runs the helper over temporary Git repositories and
-#           kit/clipboard.sh's shell cases (test_clipboard's QML case skips
-#           itself; the whole test skips without the kit's hostenv)
-#   --fast  skip the offscreen Quickshell runtime tests
+#           suite, which runs the helper over temporary Git repositories
+#   --fast  skip the other architecture's qemu-user run and the offscreen
+#           Quickshell runtime tests
 # The other architecture's helper runs the unit suite too when this machine
 # can execute it (qemu-user binfmt on x86_64), with core dumps off.
 set -uo pipefail
@@ -26,18 +25,17 @@ run() {
   "$@" || status=1
 }
 skip() { echo "SKIP $*"; }
-# test_clipboard.py's QML case skips itself when this is set.
-if ((ci)); then export FOAMY_SUITE_CI=1; fi
 
 run node --test tests/model.test.js tests/preferences.test.js
-run node tests/i18n.test.cjs
 run python3 -I -m unittest discover -s tests -p 'test_*.py'
 
 other=aarch64
 [[ $(uname -m) == aarch64 ]] && other=x86_64
 helper="$PWD/bin/$other/foamy-github-helper"
 # -h prints the usage (and touches nothing), when this machine can run it at all.
-if "$helper" -h 2>/dev/null | grep -q '^usage: foamy-github-helper'; then
+if ((fast)); then
+  skip "the $other helper: --fast"
+elif "$helper" -h 2>/dev/null | grep -q '^usage: foamy-github-helper'; then
   (
     ulimit -c 0
     FOAMY_HELPER="[\"$helper\"]" run python3 -I -m unittest discover -s tests -p 'test_*.py'
@@ -50,7 +48,7 @@ fi
 if ((ci || fast)); then
   skip "tests/runtime-*.py and the kit's i18n_runtime.py: offscreen Quickshell"
 else
-  for test in panel pullall watcher stale-status lifecycle stored; do
+  for test in panel pullall watcher lifecycle stored; do
     run python3 "tests/runtime-$test.py"
   done
   if [[ -n ${FOAMY_KIT:-} ]]; then

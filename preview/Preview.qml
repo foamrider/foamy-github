@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import "../kit"
 import ".." as Plugin
@@ -8,7 +9,7 @@ Item {
   id: preview
   required property QtObject bar
   required property Item anchorItem
-  property var previewStates: ["repositories", "lfs-untrusted", "lfs-trusted", "clean", "empty", "unavailable", "settings", "settings-lfs", "settings-no-lfs", "settings-error", "fetching"]
+  property var previewStates: ["repositories", "lfs-untrusted", "lfs-trusted", "clean", "clean-warning", "empty", "unavailable", "settings", "settings-first", "settings-lfs", "settings-no-lfs", "settings-error", "fetching", "pulled"]
   property string previewState: "repositories"
   property int settleMs: previewState === "settings-lfs" || previewState === "settings-no-lfs" ? 1500 : 600
   readonly property var popup: previewPopup
@@ -69,10 +70,16 @@ Item {
   QtObject {
     id: mock
     readonly property bool lfsState: preview.previewState.indexOf("lfs-") === 0
-    readonly property bool clean: preview.previewState === "clean"
+    // "clean-warning": every repository clean while a kept failure (here the
+    // watcher's) is on the warning line; the status check itself works.
+    readonly property bool warned: preview.previewState === "clean-warning"
+    readonly property bool clean: preview.previewState === "clean" || warned
     readonly property bool empty: preview.previewState === "empty"
     readonly property bool unavailable: preview.previewState === "unavailable"
     readonly property bool fetching: preview.previewState === "fetching"
+    // After a Pull all: one repository pulled, one failed with Git's error
+    // and one refused by the helper with a text that names it.
+    readonly property bool pulled: preview.previewState === "pulled"
     readonly property var affectedRepos: clean || empty ? [] : unavailable ? [preview.row("Work/monorepo", "main", 0, 0, 0, {
         complete: false,
         error: "Git inspection timed out. Open the repository in lazygit and retry."
@@ -94,16 +101,28 @@ Item {
         lastSuccess: preview.now - 600,
         failures: clean || empty || unavailable ? [] : [1, 2, 3]
       })
-    readonly property string lastError: unavailable ? "Live monitoring unavailable; using timed refresh." : ""
+    readonly property var refusal: Model.actionMessage({
+      ok: false,
+      message: "Work/docs has no upstream branch",
+      key: "%1 has no upstream branch",
+      values: ["Work/docs"]
+    }, "")
+    readonly property var pullFailures: [
+      {
+        label: "fatal: '/home/me/GitHub/old-host/notes.git' does not appear to be a git repository"
+      },
+      refusal]
+    readonly property string lastError: unavailable || warned ? "Live monitoring unavailable; using timed refresh." : pulled ? Model.messageText(pullFailures, FoamyI18n.t, FoamyI18n.tn) : ""
     readonly property double lastChecked: preview.now
-    readonly property string actionStatus: ""
+    readonly property string actionStatus: pulled ? FoamyI18n.tn("Pulled %1 repositories", 1) : ""
     readonly property bool syncing: fetching
     readonly property bool refreshing: false
     readonly property bool repositoryActionRunning: false
     readonly property bool busy: fetching
     // Every repository found (Settings lists only those using LFS: neither
     // .dotfiles nor Work/old-site, which stopped using LFS but keeps its trust record).
-    readonly property var repos: preview.previewState === "settings-no-lfs" ? preview.sample : [preview.row(".dotfiles", "main", 0, 0, 1, {
+    // "settings-first" is a new user's: no folders saved, so none.
+    readonly property var repos: preview.previewState === "settings-first" ? [] : preview.previewState === "settings-no-lfs" ? preview.sample : [preview.row(".dotfiles", "main", 0, 0, 1, {
         identity: "65:512:1"
       }), preview.row("Personal/game-assets", "main", 0, 0, 12, {
         usesLfs: true,
@@ -139,7 +158,7 @@ Item {
       Plugin.GithubView {
         service: mock
         settings: ({
-            repositoryFolders: [
+            repositoryFolders: preview.previewState === "settings-first" ? [] : [
               {
                 path: "~/GitHub",
                 depth: 2
@@ -162,9 +181,11 @@ Item {
     }
   }
 
-  // Open the first row's Git LFS note, with the keyboard cursor on its LFS
-  // button; "fetching": the cursor on the footer's spinning Refresh
-  // (restarted on every state: the body is kept between states).
+  // Open the first row's Git LFS note, with the pointer's cursor on its LFS
+  // button; "fetching": that cursor on the footer's spinning Refresh;
+  // Settings: the folder rows of this state's settings, which the page
+  // loads only as it opens (restarted on every state: the body is kept
+  // between states).
   Timer {
     id: lfsTimer
     interval: 300
@@ -175,6 +196,8 @@ Item {
         preview.popup.bodyItem.showLfsInfo(0)
       if (preview.previewState === "fetching")
         preview.popup.bodyItem.showRefreshCursor()
+      if (preview.previewState.indexOf("settings") === 0)
+        preview.popup.bodyItem.loadFolders()
     }
   }
   // Settings → the end of the page (Git LFS, when shown), once the card has its height.

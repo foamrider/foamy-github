@@ -25,8 +25,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::git::{self, READ_CONFIG, Run};
-use crate::paths;
-use crate::pin::{self, Pin};
+use crate::pin::Pin;
 use crate::pystr;
 
 /// (scope, key, value); a key without a value (a bare boolean, which Git
@@ -39,13 +38,18 @@ pub struct Entry {
 }
 
 const READ_OVERRIDES: [(&str, &str); 1] = [("status.submoduleSummary", "false")];
-const FETCH_OVERRIDES: [(&str, &str); 12] = [
+// The protocol entries close what GIT_ALLOW_PROTOCOL closes, for a Git
+// that runs without it: local transports never, the user's own config
+// allowing them or not.
+const FETCH_OVERRIDES: [(&str, &str); 14] = [
     ("protocol.allow", "never"),
     ("protocol.https.allow", "always"),
     ("protocol.http.allow", "always"),
     ("protocol.ssh.allow", "always"),
     ("protocol.git.allow", "always"),
-    ("protocol.file.allow", "always"),
+    ("protocol.file.allow", "never"),
+    ("protocol.ext.allow", "never"),
+    ("protocol.fd.allow", "never"),
     ("maintenance.auto", "false"),
     ("gc.auto", "0"),
     ("gc.autoPackLimit", "0"),
@@ -170,13 +174,14 @@ pub fn config_entries(repo: &[u8], pin: Option<&Pin>) -> Result<Vec<Entry>> {
         output.extend_from_slice(chunk);
         Ok(())
     };
+    let readonly = pin.map(Pin::read_only);
     // Listing config runs nothing; the read flags only guard against future changes.
     let run = Run::new(
         repo,
         &[b"config", b"--show-scope", b"--includes", b"--list", b"-z"],
     )
     .sandbox(true)
-    .pin(pin);
+    .pin(readonly.as_ref());
     let finished = git::read_git(&run, &mut consume, Some(git::MAX_CAPTURE_BYTES * 4))?;
     if !finished.success() {
         return Err(Error::inspection(git::concise_error(
@@ -647,49 +652,6 @@ pub fn overlay_config(entries: &[Entry], fetch: bool) -> Vec<(Vec<u8>, Option<Ve
     minimal
 }
 
-/// The pin with a read-only `minimal` config mounted over the repository's
-/// own config and an empty file over any config.worktree. Returns the
-/// overlay pin and the private files to remove afterwards.
-pub fn config_overlay(
-    pin: &Pin,
-    minimal: &[(Vec<u8>, Option<Vec<u8>>)],
-) -> Result<(Pin, Vec<Vec<u8>>)> {
-    let root = pin::private_dir(&pin::cache_dir()?, b"overlay")?;
-    let mut files = Vec::new();
-    let result = (|| {
-        let config = pin::private_file(&root, "config-", &config_text(minimal))?;
-        files.push(config.clone());
-        let empty = pin::private_file(&root, "config-", b"")?;
-        files.push(empty.clone());
-        let (git_path, common_path) = (pin.git_path().to_vec(), pin.common_path().to_vec());
-        let mut extra = vec![("--ro-bind", config, paths::join(&common_path, b"config"))];
-        let mut directories = vec![git_path.clone()];
-        if common_path != git_path {
-            directories.push(common_path);
-        }
-        for directory in directories {
-            let worktree_config = paths::join(&directory, b"config.worktree");
-            if std::fs::symlink_metadata(paths::os(&worktree_config)).is_ok() {
-                extra.push(("--ro-bind", empty.clone(), worktree_config));
-            }
-        }
-        Ok(pin.with_extra(extra))
-    })();
-    match result {
-        Ok(overlay) => Ok((overlay, files)),
-        Err(error) => {
-            remove_files(&files);
-            Err(error)
-        }
-    }
-}
-
-pub fn remove_files(files: &[Vec<u8>]) {
-    for name in files {
-        let _ = std::fs::remove_file(paths::os(name));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,12 +704,18 @@ mod tests {
     }
 
     #[test]
-    fn filter_names_round_trip_byte_exact() {
-        use std::os::unix::ffi::OsStrExt;
-        let env = config_environment(&[(b"filter.x\xff.clean".to_vec(), Vec::new())]);
-        assert!(
-            env.iter()
-                .any(|(_, value)| value.as_bytes() == b"filter.x\xff.clean")
+    fn hostile_remote_names_and_urls_stay_one_value() {
+        // A repository chooses its remote names and URLs, and both go into
+        // the frozen configs: a quote, a backslash or a line break must not
+        // end the value or start a new section.
+        let entries = [entry(
+            "local",
+            b"remote.o\"x\\y.url",
+            Some(b"a\"b\\c\n[core]\n\tfsmonitor = evil"),
+        )];
+        assert_eq!(
+            config_text(&overlay_config(&entries, false)),
+            b"[remote \"o\\\"x\\\\y\"]\n\turl = \"a\\\"b\\\\c\\n[core]\\n\\tfsmonitor = evil\"\n"
         );
     }
 
