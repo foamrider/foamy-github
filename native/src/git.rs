@@ -687,6 +687,76 @@ mod tests {
     }
 
     #[test]
+    fn pull_deadline_releases_the_index_and_stops_the_filter() {
+        use std::fs;
+
+        let repo = pin::test_directory("foamy-github-pull-deadline-");
+        let env = [
+            (OsString::from("HOME"), repo.as_os_str().to_owned()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ];
+        let setup = Command::new("/bin/sh")
+            .args(["-ec", r#"
+                git init -qb main
+                git config user.name Fixture
+                git config user.email fixture@example.invalid
+                echo '*.pkg filter=gate' > .gitattributes
+                git add .gitattributes
+                git commit -qm base
+                git switch -qc incoming
+                echo release > release.pkg
+                git add release.pkg
+                git commit -qm incoming
+                git switch -q main
+                git config filter.gate.required true
+                git config filter.gate.clean cat
+                git config filter.gate.smudge "exec flock -F .git/filter.lock sh -c 'test -f .git/index.lock && touch .git/filter-started && exec sleep 30'"
+            "#])
+            .current_dir(&repo)
+            .env_clear()
+            .envs(env.iter().cloned())
+            .output()
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let head = repo.join(".git/refs/heads/main");
+        let before = fs::read(&head).unwrap();
+        let run = Run::new(
+            repo.as_os_str().as_bytes(),
+            &[b"pull", b"--ff-only", b".", b"incoming"],
+        )
+        .env(&env)
+        .timeout(2);
+        let error = run_git(&run)
+            .err()
+            .expect("the held checkout must time out");
+        assert_eq!(
+            error.text(),
+            b"Git operation timed out. Check the repository in lazygit before retrying."
+        );
+        assert!(
+            repo.join(".git/filter-started").is_file(),
+            "filter must have observed the locked index"
+        );
+        assert!(
+            !repo.join(".git/index.lock").exists(),
+            "Git must release its own index lock"
+        );
+        // Only the filter holds this lock, through exec and until it exits.
+        let filter_lock = fs::File::open(repo.join(".git/filter.lock")).unwrap();
+        filter_lock
+            .try_lock()
+            .expect("filter process is still running");
+        assert_eq!(fs::read(head).unwrap(), before);
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn stderr_is_drained_and_only_its_head_is_kept() {
         // Fetch, push and pull have no output limit: 1 MiB of diagnostics
         // must neither block the command nor stay in memory.
