@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-github-helper`
 
-- `bin/aarch64/foamy-github-helper`: sha256 `1f2fbe621d8e0fe8dc71590a26f05ff6baade95845a0fad506b77ce656d36f8c`
-- `bin/x86_64/foamy-github-helper`: sha256 `7f4303afcf9315c66ba2294d16dc894d8959b28d09ad28042d688cb0540c8ada`
-- `native/native.pin`: source `ee52247379e90fb406e95af49ffc933f064bc4d2d8fec66631c89fa4f7dbb515`, toolchain 1.99.1
+- `bin/aarch64/foamy-github-helper`: sha256 `6e44ad8ff95a9be5723a83091e2f8d551b8a9fb378a60a5442bf7ab8f4c8db66`
+- `bin/x86_64/foamy-github-helper`: sha256 `823b28861656b8d8c28ea0b6345e0a16d48e5b729adef9827f6ff95ed2102750`
+- `native/native.pin`: source `4280a080cc5ec8d821911fca5cdd4cb6aec4953c20cc7dcd5330e5ad36cb871c`, toolchain 1.99.1
 
 ### Crates linked into `foamy-github-helper`
 

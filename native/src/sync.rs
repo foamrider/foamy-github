@@ -15,6 +15,7 @@ use crate::pystr;
 use crate::status::{self, Folder, Repository, Trust};
 
 const FETCH_TIMEOUT_SECONDS: u64 = 30;
+const PULL_TIMEOUT_SECONDS: u64 = 30 * 60;
 const FETCH_RETRY_DELAYS: [u64; 2] = [2, 5];
 const FETCH_PATHS: [&[u8]; 17] = [
     b"objects",
@@ -442,17 +443,29 @@ pub fn repository_action(
         Vec::new()
     };
     // An explicit push/pull runs with the repository's own config, as in a terminal.
-    let completed = git::run_git(
+    let timeout = if mode == "pull" {
+        PULL_TIMEOUT_SECONDS
+    } else {
+        FETCH_TIMEOUT_SECONDS
+    };
+    let result = git::run_git(
         &Run::new(&repo.path, &arguments)
-            .timeout(FETCH_TIMEOUT_SECONDS)
+            .timeout(timeout)
             .config(&[]),
-    )
-    .ok();
-    if !completed.as_ref().is_some_and(Finished::success) {
-        return Ok(Obj::new().with("ok", false).with("operation", mode).with(
-            "message",
-            git::concise_error(completed.as_ref(), &format!("{mode} failed")),
-        ));
+    );
+    let failure = match result {
+        Ok(completed) if completed.success() => None,
+        Ok(completed) => Some(git::concise_error(
+            Some(&completed),
+            &format!("{mode} failed"),
+        )),
+        Err(error) => Some(error.text()),
+    };
+    if let Some(reason) = failure {
+        return Ok(Obj::new()
+            .with("ok", false)
+            .with("operation", mode)
+            .with("message", reason));
     }
     if mode == "pull" && !before_head.is_empty() {
         let after_head = git::command_text(&repo.path, &[b"rev-parse", b"HEAD"]);

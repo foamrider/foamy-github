@@ -87,6 +87,8 @@ Item {
   property int statusTimeoutMs: 120000
   property int syncTimeoutMs: 300000
   property int actionTimeoutMs: 90000
+  // The native pull has 30 minutes for fetch, filters and checkout, plus time here for inspection.
+  readonly property int pullTimeoutMs: 31 * 60 * 1000
   function helperCommand(args) {
     return root.helperCommandOverride.length > 0 ? root.helperCommandOverride : FoamyNative.command(root.pluginDir, "foamy-github-helper", args)
   }
@@ -395,6 +397,7 @@ Item {
     operationErrors = []
     actionMessageTimer.stop()
     setActionStatus(mode === "push" ? "Pushing %1…" : "Pulling %1…", [String(repo.label || repo.name || "repository")])
+    actionDeadline.interval = mode === "pull" ? root.pullTimeoutMs : Math.max(1, root.actionTimeoutMs)
     actionDeadline.restart()
     repositoryActionProcess.command = helperCommand([mode, String(repo.path)].concat(helperArguments()))
     repositoryActionProcess.running = true
@@ -743,7 +746,6 @@ Item {
 
   Timer {
     id: actionDeadline
-    interval: Math.max(1, root.actionTimeoutMs)
     repeat: false
     onTriggered: repositoryActionProcess.expire()
   }
