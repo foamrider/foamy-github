@@ -39,6 +39,26 @@ class GitErrorsTest(HelperTest):
         self.assertFalse(row["complete"])
         return row["error"]
 
+    def test_push_reports_native_timeout_to_the_panel(self):
+        repo = self.init_repo(self.root / "work")
+        remote = self.root / "remote.git"
+        self.git("clone", "-q", "--bare", repo, remote, cwd=self.root)
+        self.git("remote", "add", "origin", remote, cwd=repo)
+        self.git("push", "-qu", "origin", "main", cwd=repo)
+        before = self.git("rev-parse", "HEAD", cwd=remote)
+        self.git("commit", "-q", "--allow-empty", "-m", "ahead", cwd=repo)
+        hook = repo / ".git/hooks/pre-push"
+        hook.write_text("#!/bin/sh\ntouch .git/push-started\nexec sleep 60\n")
+        hook.chmod(0o700)
+
+        code, reply = self.action("push", repo, [{"path": str(repo), "depth": 0}])
+        self.assertTrue((repo / ".git/push-started").is_file())
+        self.assertEqual(code, 1)
+        self.assertEqual(reply["operation"], "push")
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["message"], "Git operation timed out. Check the repository in lazygit before retrying.")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=remote), before)
+
     def test_keeps_cause_instead_of_trailing_git_advice(self):
         message = (
             "fatal: 'origin' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\n"

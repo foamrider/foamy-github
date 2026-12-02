@@ -8,7 +8,7 @@
 //! and exit `128 + signal`; children are recorded under the same lock that
 //! spawns them, so none can slip through between spawn and record.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd, RawFd};
@@ -48,12 +48,12 @@ pub const READ_CONFIG: [&str; 6] = [
 #[derive(Default)]
 struct Registry {
     terminating: bool,
-    groups: BTreeSet<i32>,
+    groups: BTreeMap<i32, bool>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     terminating: false,
-    groups: BTreeSet::new(),
+    groups: BTreeMap::new(),
 });
 static CLEANUP: OnceLock<fn()> = OnceLock::new();
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -107,11 +107,15 @@ pub fn install_signal_handlers(cleanup: fn()) {
     }
 }
 
-fn kill_recorded(state: &Registry) {
-    for &group in &state.groups {
-        if let Some(pid) = Pid::from_raw(group) {
-            let _ = kill_process_group(pid, Signal::KILL);
+// A pull may own Git's index.lock while a smudge filter runs. Let Git's
+// signal handler unlink its own lock before forcing stragglers to exit.
+// Stay within the panel's one-second grace period for a wedged helper.
+fn stop_group(group: i32, pulling: bool) {
+    if let Some(pid) = Pid::from_raw(group) {
+        if pulling && kill_process_group(pid, Signal::TERM).is_ok() {
+            thread::sleep(Duration::from_millis(500));
         }
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
@@ -119,7 +123,9 @@ fn terminate(signum: i32) -> ! {
     {
         let mut state = registry();
         state.terminating = true;
-        kill_recorded(&state);
+        for (&group, &pulling) in &state.groups {
+            stop_group(group, pulling);
+        }
     }
     if let Some(cleanup) = CLEANUP.get() {
         cleanup();
@@ -305,17 +311,6 @@ fn build(run: &Run<'_>) -> Result<Command> {
     Ok(command)
 }
 
-fn kill_group(child: &mut Child) {
-    if let Some(pid) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
-    let _ = child.kill();
-}
-
-fn unregister(pid: i32) {
-    registry().groups.remove(&pid);
-}
-
 /// `read_git`: runs Git, hands stdout to `consume` chunk by chunk, keeps
 /// 8 KiB of stderr, and fails past `timeout` or when stdout and stderr
 /// together exceed `output_limit`.
@@ -338,17 +333,28 @@ pub fn read_git(
         let child = command
             .spawn()
             .map_err(|error| Error::os(error, Some(&program)))?;
-        state.groups.insert(child.id() as i32);
+        state
+            .groups
+            .insert(child.id() as i32, run.first_arg() == b"pull");
         child
     };
     let pid = child.id() as i32;
-    let result = pump(&mut child, deadline, consume, output_limit);
+    let timeout_reason = if matches!(run.first_arg(), b"pull" | b"push") {
+        "Git operation timed out. Check the repository in lazygit before retrying."
+    } else {
+        "Git inspection timed out. Open the repository in lazygit and retry."
+    };
+    let result = pump(&mut child, deadline, consume, output_limit, timeout_reason);
     let finished = match result {
         Ok(stderr) => {
             // Both pipes closed: wait for the exit within the deadline.
             loop {
+                // Reap and unregister together, so the signal handler cannot
+                // target a recycled process-group ID after a successful exit.
+                let mut state = registry();
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        state.groups.remove(&pid);
                         let code = status.code().unwrap_or_else(|| {
                             128 + std::os::unix::process::ExitStatusExt::signal(&status)
                                 .unwrap_or(0)
@@ -362,6 +368,7 @@ pub fn read_git(
                     Ok(None) => {}
                     Err(error) => break Err(Error::os(error, None)),
                 }
+                drop(state);
                 let now = Instant::now();
                 if now >= deadline {
                     break Err(Error::inspection(
@@ -376,10 +383,13 @@ pub fn read_git(
     if finished.is_err() {
         // On cancellation, kill helpers that inherited pipes after Git
         // exited. Successful commands may leave background maintenance.
-        kill_group(&mut child);
+        let mut state = registry();
+        if let Some(pulling) = state.groups.remove(&pid) {
+            stop_group(pid, pulling);
+        }
+        drop(state);
+        let _ = child.wait();
     }
-    let _ = child.wait();
-    unregister(pid);
     finished
 }
 
@@ -388,6 +398,7 @@ fn pump(
     deadline: Instant,
     consume: &mut dyn FnMut(&[u8]) -> Result<()>,
     output_limit: Option<usize>,
+    timeout_reason: &str,
 ) -> Result<Vec<u8>> {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -397,9 +408,7 @@ fn pump(
     while stdout.is_some() || stderr.is_some() {
         let now = Instant::now();
         if now >= deadline {
-            return Err(Error::inspection(
-                "Git inspection timed out. Open the repository in lazygit and retry.",
-            ));
+            return Err(Error::inspection(timeout_reason));
         }
         let left = deadline - now;
         let wait = Timespec {
@@ -678,6 +687,79 @@ mod tests {
     }
 
     #[test]
+    fn pull_deadline_releases_the_index_and_stops_the_filter() {
+        use std::fs;
+
+        let repo = pin::test_directory("foamy-github-pull-deadline-");
+        let env = [
+            (OsString::from("HOME"), repo.as_os_str().to_owned()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ];
+        let setup = Command::new("/bin/sh")
+            .args(["-ec", r#"
+                git init -qb main
+                git config user.name Fixture
+                git config user.email fixture@example.invalid
+                echo '*.pkg filter=gate' > .gitattributes
+                git add .gitattributes
+                git commit -qm base
+                git switch -qc incoming
+                echo release > release.pkg
+                git add release.pkg
+                git commit -qm incoming
+                git switch -q main
+                git config filter.gate.required true
+                git config filter.gate.clean cat
+                git config filter.gate.smudge "exec flock -F .git/filter.lock sh -c 'test -f .git/index.lock && touch .git/filter-started && exec env --ignore-signal=TERM sleep 30'"
+            "#])
+            .current_dir(&repo)
+            .env_clear()
+            .envs(env.iter().cloned())
+            .output()
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        let head = repo.join(".git/refs/heads/main");
+        let before = fs::read(&head).unwrap();
+        let run = Run::new(
+            repo.as_os_str().as_bytes(),
+            &[b"pull", b"--ff-only", b".", b"incoming"],
+        )
+        .env(&env)
+        .timeout(2);
+        let error = run_git(&run)
+            .err()
+            .expect("the held checkout must time out");
+        assert_eq!(
+            error.text(),
+            b"Git operation timed out. Check the repository in lazygit before retrying."
+        );
+        assert!(
+            repo.join(".git/filter-started").is_file(),
+            "filter must have observed the locked index"
+        );
+        assert!(
+            !repo.join(".git/index.lock").exists(),
+            "Git must release its own index lock"
+        );
+        // Only the filter holds this lock, through exec and until it exits.
+        let stopped = Command::new("/usr/bin/flock")
+            .args(["-w", "2"])
+            .arg(repo.join(".git/filter.lock"))
+            .arg("/usr/bin/true")
+            .status()
+            .unwrap();
+        assert!(stopped.success(), "filter process is still running");
+        assert_eq!(fs::read(head).unwrap(), before);
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn stderr_is_drained_and_only_its_head_is_kept() {
         // Fetch, push and pull have no output limit: 1 MiB of diagnostics
         // must neither block the command nor stay in memory.
@@ -706,6 +788,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
             &mut consume,
             None,
+            "fixture timed out",
         )
         .expect("the command did not finish: its stderr was not drained");
         assert!(

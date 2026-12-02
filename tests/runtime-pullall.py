@@ -137,6 +137,8 @@ ShellRoot {
       var view = panel.popup.bodyItem
       if (phase === 0) {
         if (service.repos.length < 4 || service.busy || view === null) return
+        // A pull has its own checkout budget even when a short push would time out.
+        service.actionTimeoutMs = 1
         check(service.pullableRepos.length === 3, "three clean clones can pull: " + service.pullableRepos.length)
         // Four repositories behind (eight commits), one changed (two files),
         // and the remote state unknown: nothing was fetched.

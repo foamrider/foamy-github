@@ -97,7 +97,7 @@
 //! HEAD`, `rev-list --count <a>..<b>`. Each in its own session with
 //! `PR_SET_PDEATHSIG`, stdin `/dev/null`, `GIT_TERMINAL_PROMPT=0`,
 //! `GIT_OPTIONAL_LOCKS=0`; deadlines 8 s (15 s for status/ls-files, 30 s
-//! for fetch/push/pull), output caps 64 KiB (read commands), 256 KiB
+//! for fetch/push, 30 min for an explicit pull), output caps 64 KiB (read commands), 256 KiB
 //! (config listing), 16 MiB (records, each at most 16 KiB), 8 KiB of
 //! stderr kept. The trust model's overrides and sandboxes are described in
 //! `config.rs` and `pin.rs`, and in the README:
@@ -341,6 +341,8 @@ fn status_main(args: &[OsString]) -> ExitCode {
             ),
         }
     })();
+    // A stop signal owns cleanup and exit. Suppress any partial Git result.
+    git::wait_if_terminating();
     pin::remove_ssh_copies();
     let payload = match outcome {
         Ok(payload) => payload,

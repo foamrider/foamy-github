@@ -202,7 +202,9 @@ shows an error on its row instead of downloading it. Your global
 `core.hooksPath` hooks don't run for automatic commands. Files tracked with Git LFS that you touched can count as
 changed until Git refreshes its index. **Push and pull** are explicit actions
 on one repository and run with its normal Git config and hooks, exactly like
-`git push` in a terminal.
+`git push` in a terminal. An explicit pull has a 30-minute deadline for fetching
+and checking out large Git LFS files. If a pull is interrupted, inspect the
+working tree in lazygit before retrying.
 
 Requires Git 2.31 or later (`GIT_CONFIG_COUNT`); `--no-auto-maintenance`
 needs 2.29.
