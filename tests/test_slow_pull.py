@@ -69,7 +69,8 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())
 
     def test_interrupted_pull_releases_git_index(self):
         self.pull.terminate()
-        self.pull.communicate(timeout=10)
+        out, _ = self.pull.communicate(timeout=10)
+        self.assertEqual(out, b"", "an interrupted pull must not publish a result")
         self.assertEqual(self.pull.returncode, 128 + signal.SIGTERM)
         self.filter.settimeout(2)
         self.assertEqual(self.filter.recv(1), b"")

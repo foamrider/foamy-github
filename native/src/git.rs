@@ -712,7 +712,7 @@ mod tests {
                 git switch -q main
                 git config filter.gate.required true
                 git config filter.gate.clean cat
-                git config filter.gate.smudge "exec flock -F .git/filter.lock sh -c 'test -f .git/index.lock && touch .git/filter-started && exec sleep 30'"
+                git config filter.gate.smudge "exec flock -F .git/filter.lock sh -c 'test -f .git/index.lock && touch .git/filter-started && exec env --ignore-signal=TERM sleep 30'"
             "#])
             .current_dir(&repo)
             .env_clear()
@@ -748,10 +748,13 @@ mod tests {
             "Git must release its own index lock"
         );
         // Only the filter holds this lock, through exec and until it exits.
-        let filter_lock = fs::File::open(repo.join(".git/filter.lock")).unwrap();
-        filter_lock
-            .try_lock()
-            .expect("filter process is still running");
+        let stopped = Command::new("/usr/bin/flock")
+            .args(["-w", "2"])
+            .arg(repo.join(".git/filter.lock"))
+            .arg("/usr/bin/true")
+            .status()
+            .unwrap();
+        assert!(stopped.success(), "filter process is still running");
         assert_eq!(fs::read(head).unwrap(), before);
         fs::remove_dir_all(repo).unwrap();
     }

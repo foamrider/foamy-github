@@ -341,6 +341,8 @@ fn status_main(args: &[OsString]) -> ExitCode {
             ),
         }
     })();
+    // A stop signal owns cleanup and exit. Suppress any partial Git result.
+    git::wait_if_terminating();
     pin::remove_ssh_copies();
     let payload = match outcome {
         Ok(payload) => payload,
