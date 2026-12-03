@@ -821,21 +821,30 @@ pub fn marker_is_running() -> bool {
     let Ok(path) = syncing_path() else {
         return false;
     };
-    let Ok(text) = std::fs::read(paths::os(&path)) else {
+    marker_names_a_running_process(&path)
+}
+
+fn marker_names_a_running_process(path: &[u8]) -> bool {
+    let Ok(text) = std::fs::read(paths::os(path)) else {
         return false;
     };
-    let Some(pid) = String::from_utf8(text)
+    let Some(raw) = String::from_utf8(text)
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
     else {
         return false;
     };
-    // SAFETY: kill(2) with signal 0 only checks for the process.
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        let _ = std::fs::remove_file(paths::os(&path));
-        return false;
+    // Only a positive number names one process. To kill(2), 0 and a negative
+    // number name a process group, so such a marker is stale and is removed.
+    // Any error counts as "not running", EPERM (another user's process)
+    // included: a fetch is always this user's process.
+    let running = raw > 0
+        && rustix::process::Pid::from_raw(raw)
+            .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
+    if !running {
+        let _ = std::fs::remove_file(paths::os(path));
     }
-    true
+    running
 }
 
 fn now() -> i64 {
@@ -999,6 +1008,39 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn a_sync_marker_counts_only_for_a_live_process_and_a_stale_one_is_removed() {
+        let dir = crate::pin::test_directory("foamy-github-marker-");
+        let path = dir.join("syncing");
+        let own = std::process::id().to_string();
+        // This test's own process group exists, so kill(2) would accept both
+        // 0 and the negative group id; neither names a fetch process.
+        let group = format!("-{}", rustix::process::getpgrp().as_raw_nonzero());
+        // Above the kernel's largest pid, so no process can have it.
+        let dead = i32::MAX.to_string();
+        let cases: [(&str, bool); 5] = [
+            (&own, true),
+            (&dead, false),
+            ("0", false),
+            (&group, false),
+            ("-1", false),
+        ];
+        for (content, running) in cases {
+            std::fs::write(&path, format!("{content}\n")).unwrap();
+            assert_eq!(
+                marker_names_a_running_process(paths::bytes(&path)),
+                running,
+                "marker {content:?}"
+            );
+            assert_eq!(path.exists(), running, "marker file kept for {content:?}");
+        }
+        // Not a number: not running, and the file is left alone.
+        std::fs::write(&path, "soon\n").unwrap();
+        assert!(!marker_names_a_running_process(paths::bytes(&path)));
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
