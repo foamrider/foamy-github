@@ -99,6 +99,25 @@ test('Git\'s own text in a kept push or pull failure shows as it is, "{length}" 
   assert.equal(Model.messageText([failure], nb, nbv), diagnostic)
 })
 
+test('Pull all names the repositories it left out in one text, before its failures', () => {
+  const failure = Model.actionMessage({ok: false, operation: 'pull', message: 'fatal: no remote'}, 'Repository action failed')
+  const en = (label, values) => I18n.text(label, 'en', values)
+  const enp = (label, count, values) => I18n.plural(label, count, 'en', values)
+  const nbp = (label, count, values) => I18n.plural(label, count, 'nb', values)
+  const shown = (skipped, failures, tr, tn) => Model.messageText(Model.pullAllErrors(skipped, failures), tr, tn)
+  assert.equal(shown(['alpha'], [], en, enp),
+    'Not pulled: alpha. Pull all pulls only trusted repositories; pull it from its row.')
+  assert.equal(shown(['alpha', 'beta'], [failure], en, enp),
+    'Not pulled: alpha, beta. Pull all pulls only trusted repositories; pull each from its row. · fatal: no remote')
+  assert.equal(shown(['alpha', 'beta'], [], nb, nbp),
+    'Ikke hentet: alpha, beta. «Hent alle» henter bare klarerte prosjekter; hent hvert av dem fra raden sin.')
+  assert.deepEqual(Model.pullAllErrors([], [failure]), [failure])
+  // Those that can't be trusted, by count.
+  const counted = (n, tr, tn) => Model.messageText(Model.pullAllErrors([], [], n), tr, tn)
+  assert.equal(counted(1, en, enp), "1 repository can't be trusted, so Pull all didn't pull it; pull it from its row.")
+  assert.equal(counted(4, nb, nbp), '4 prosjekter kan ikke klareres, så «Hent alle» hentet dem ikke; hent hvert av dem fra raden sin.')
+})
+
 test('every catalog plural has one and other forms, and Norwegian covers every English key', () => {
   const tokens = text => [...text.matchAll(/%[1-9][0-9]*|\{\w+\}/g)].map(m => m[0]).sort()
   const forms = value => typeof value === 'object' ? Object.values(value) : [value]

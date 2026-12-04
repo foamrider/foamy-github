@@ -225,12 +225,77 @@ function pullableRepos(repos) {
   return (repos || []).filter(canPull)
 }
 
-// Repositories Settings → Git LFS lists, by label: only those that use Git
-// LFS. Trust records of other repositories (one that stopped using LFS, or
-// isn't found) are kept as they are, never pruned; they just aren't listed.
-function lfsRepos(repos) {
-  return (repos || []).filter(function(repo) { return !!repo && repo.usesLfs === true })
+// The warning line after Pull all, as message data: first the repositories
+// left out because they aren't trusted (their labels in one text, with the
+// way forward), then how many can't be trusted at all (no identity), then
+// each failure as it came.
+function pullAllErrors(skipped, failures, unapprovable) {
+  var left = skipped.length === 0 ? [] : [{
+    label: "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row.",
+    values: [skipped.join(", ")],
+    count: skipped.length
+  }]
+  // Those that can't be trusted (no identity) are only counted.
+  var untrustable = unapprovable > 0 ? [{
+    label: "%1 repositories can't be trusted, so Pull all didn't pull them; pull each from its row.",
+    values: [unapprovable],
+    count: unapprovable
+  }] : []
+  return left.concat(untrustable, failures)
+}
+
+// What Settings → Trusted repositories lists, by label: the repositories
+// found that use Git LFS (trust can be turned on there), every other
+// repository found that `trusted` covers at its current identity, and every
+// saved approval no found repository matches (its checkout is missing,
+// offline or replaced), marked `missing`, so that any approval can be
+// removed. Trust can only be removed for a repository without LFS; Pull all
+// asks for it.
+function trustListRepos(repos, trusted) {
+  var found = (repos || []).filter(function(repo) { return !!repo && (repo.usesLfs === true || isTrusted(trusted, repo)) })
+  var missing = (trusted || []).filter(function(entry) { return !isTrusted(found, entry) })
+    .map(function(entry) {
+      var parts = String(entry.path).split("/").filter(function(part) { return part !== "" })
+      return { label: parts.length > 0 ? parts[parts.length - 1] : String(entry.path), path: String(entry.path), identity: String(entry.identity), missing: true }
+    })
+  return found.concat(missing)
     .sort(function(a, b) { return String(a.label).toLowerCase() < String(b.label).toLowerCase() ? -1 : 1 })
+}
+
+// The repositories a Pull all would pull, as { label, path, identity }: what
+// the prompt binds the pull to.
+function pullTargets(pullable) {
+  return (pullable || []).filter(function(repo) { return !!repo })
+    .map(function(repo) { return { label: String(repo.label || repo.name || repo.path), path: String(repo.path), identity: String(repo.identity || "") } })
+}
+
+// What Pull all asks about before it starts: the repositories it would pull
+// that `trusted` doesn't cover at their current identity, as { label, path,
+// identity }. One without an identity (no birth time, no bubblewrap) can't be
+// trusted, so it isn't asked about (see unapprovablePullable).
+function untrustedPullable(pullable, trusted) {
+  return pullTargets((pullable || []).filter(function(repo) { return !!repo && !!repo.identity && !isTrusted(trusted, repo) }))
+}
+
+// The repositories Pull all would pull that can't be trusted: without an
+// identity there is nothing to approve, so the helper leaves them out and the
+// prompt names them apart.
+function unapprovablePullable(pullable) {
+  return pullTargets((pullable || []).filter(function(repo) { return !!repo && !repo.identity }))
+}
+
+// The approvals a Pull all step carries: only the one for its own path at
+// the identity the step was queued with (none when that one is gone).
+function stepApprovals(trusted, repo) {
+  return (trusted || []).filter(function(entry) {
+    return !!entry && !!repo && entry.path === String(repo.path) && entry.identity === String(repo.identity || "") && entry.identity !== ""
+  })
+}
+
+// One text per prompt list, to tell whether a list changed (paths and
+// identities, in order).
+function promptKey(entries) {
+  return JSON.stringify((entries || []).map(function(entry) { return [entry.path, entry.identity] }))
 }
 
 // Validation for the trustedRepositories setting.
@@ -357,6 +422,7 @@ if (typeof module !== "undefined") {
     displayedRepos: displayedRepos,
     canPull: canPull,
     pullableRepos: pullableRepos,
+    pullAllErrors: pullAllErrors,
     trustedRepositories: trustedRepositories,
     withTrust: withTrust,
     isTrusted: isTrusted,
@@ -365,7 +431,12 @@ if (typeof module !== "undefined") {
     fetchOutcome: fetchOutcome,
     actionMessage: actionMessage,
     messageText: messageText,
-    lfsRepos: lfsRepos,
+    trustListRepos: trustListRepos,
+    untrustedPullable: untrustedPullable,
+    unapprovablePullable: unapprovablePullable,
+    stepApprovals: stepApprovals,
+    pullTargets: pullTargets,
+    promptKey: promptKey,
     validTrustedList: validTrustedList,
     syncErrorText: syncErrorText
   }

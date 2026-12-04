@@ -5,7 +5,7 @@
 //! # Commands
 //!
 //! ```text
-//! foamy-github-helper [status|fetch|push|pull|identity] [REPOSITORY]
+//! foamy-github-helper [status|fetch|push|pull|pull-all|identity] [REPOSITORY]
 //!                     [--folders-json JSON] [--trusted-json JSON] [--trust-repository-config]
 //! foamy-github-helper watch --folders-json JSON [--trusted-json JSON] [--trust-repository-config]
 //! foamy-github-helper pick-folder [TITLE [ACCEPT_LABEL]]
@@ -13,7 +13,7 @@
 //!
 //! Options as Python's argparse took them: anywhere, `--opt=value`, unique
 //! prefixes. Errors in the arguments print a usage line and exit 2. Only
-//! push and pull take a repository path (identity takes one too).
+//! push, pull and pull-all take a repository path (identity takes one too).
 //!
 //! - `--folders-json`: a JSON list of at most 32 folders, each an absolute
 //!   path, `~` or `~/…` (a bare string scans 2 levels) or
@@ -51,6 +51,22 @@
 //!   names the repository or a commit count also comes as `key`, its fixed
 //!   English text with `%1`, `%2` holes (a catalog key), and `values`, which
 //!   fill them in order; `count`, when present, picks the plural form.
+//! - `pull-all REPOSITORY`: one Pull all step. As `pull`, but only in a
+//!   repository a `--trusted-json` entry approves at its current (pinned)
+//!   identity (`--trust-repository-config` approves nothing); else `{"ok":
+//!   false, "skipped": true, "operation": "pull", "message", "key", "values",
+//!   "count": 1}` and no Git command runs; exit 1. Every Git command of the
+//!   step runs in the namespace of that pin (the pull in one where the rest
+//!   of the host stays writable, the reads after it read-only and without
+//!   lazy fetches), never at the path by name; for a plain `.git`
+//!   directory the pull starts in the pinned worktree (`--chdir`) without
+//!   `-C` or `GIT_DIR`. It never enters submodules (`--no-recurse-submodules`).
+//!   Before its checks it asks Git, started exactly as the pull starts,
+//!   where it would work (`rev-parse --show-toplevel --absolute-git-dir`),
+//!   and goes on only for the pinned worktree and Git directory; otherwise
+//!   it pulls nothing and says so.
+//!   Without bubblewrap, or when the pull's namespace can't start, it pulls
+//!   nothing and says which.
 //! - busy (another fetch/push/pull holds `sync.lock`): `{"ok": false, "busy":
 //!   true, "message"}`, exit 0.
 //! - `identity PATH`: the pinned identity of the repository there now, or an
@@ -119,8 +135,11 @@
 //! PATH (git, bwrap), HOME, XDG_CACHE_HOME, XDG_RUNTIME_DIR, the caller's
 //! GIT_CONFIG_COUNT/KEY/VALUE (kept; overrides are numbered after them),
 //! GIT_ASKPASS (kept when set, else empty for unattended fetches),
-//! GIT_SSH_COMMAND/GIT_SSH (an unattended fetch then uses them). There are
-//! no test-only variables.
+//! GIT_SSH_COMMAND/GIT_SSH (an unattended fetch then uses them). Git's
+//! repository-local variables (`git rev-parse --local-env-vars`: GIT_DIR,
+//! GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS, …) are removed from
+//! every Git command, GIT_CONFIG_COUNT excepted. There are no test-only
+//! variables.
 
 mod config;
 mod dbus;
@@ -147,7 +166,7 @@ use crate::json::Json;
 use crate::status::Trust;
 
 const USAGE: &str = "usage: foamy-github-helper [-h] [--folders-json FOLDERS_JSON] [--trusted-json TRUSTED_JSON] \
-[--trust-repository-config] [{status,fetch,push,pull,identity}] [repository]";
+[--trust-repository-config] [{status,fetch,push,pull,pull-all,identity}] [repository]";
 const WATCH_USAGE: &str = "usage: foamy-github-helper watch [-h] --folders-json FOLDERS_JSON [--trusted-json TRUSTED_JSON] \
 [--trust-repository-config]";
 
@@ -300,14 +319,14 @@ fn status_main(args: &[OsString]) -> ExitCode {
         );
     }
     let command = match command {
-        b"status" | b"fetch" | b"push" | b"pull" | b"identity" => {
+        b"status" | b"fetch" | b"push" | b"pull" | b"pull-all" | b"identity" => {
             std::str::from_utf8(command).unwrap_or("status")
         }
         other => {
             return usage_error(
                 USAGE,
                 &format!(
-                    "argument command: invalid choice: '{}' (choose from status, fetch, push, pull, identity)",
+                    "argument command: invalid choice: '{}' (choose from status, fetch, push, pull, pull-all, identity)",
                     String::from_utf8_lossy(other)
                 ),
             );
@@ -324,8 +343,11 @@ fn status_main(args: &[OsString]) -> ExitCode {
         pin::remove_ssh_copies();
         return ExitCode::SUCCESS;
     }
-    if matches!(command, "push" | "pull") != repository.is_some() {
-        return usage_error(USAGE, "Only push and pull require a repository path");
+    if matches!(command, "push" | "pull" | "pull-all") != repository.is_some() {
+        return usage_error(
+            USAGE,
+            "Only push, pull and pull-all require a repository path",
+        );
     }
     let outcome = (|| {
         let folders = status::parse_folders(parsed.folders.as_deref().unwrap_or(b"[]"))?;

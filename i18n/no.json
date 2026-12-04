@@ -184,9 +184,6 @@
   "Trust this repository": "Stol på dette prosjektet",
   "LFS": "LFS",
   "Git LFS, trusted": "Git LFS, klarert",
-  "Git LFS": "Git LFS",
-  "Turn on for repositories you trust. They then run their own Git LFS settings during automatic checks.": "Slå på for prosjekter du stoler på. De kjører da sine egne Git LFS-innstillinger under automatiske sjekker.",
-  "Automatic checks run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches, so its counts are exact. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatiske sjekker kjører Git uten prosjektets egne innstillinger, filtre og hooks, så ingenting i et prosjekt kan kjøre kode bare ved å ligge i disse mappene. For Git LFS betyr det at filer du har endret kan vises som endret til Git oppdaterer. Et klarert prosjekt kjører sine egne Git-innstillinger, også LFS, under automatiske sjekker og hentinger, så tellingene blir nøyaktige. Klareringen gjelder prosjektet på akkurat den stien; flytter eller gir du det nytt navn, forsvinner klareringen.",
   "Use at most 256 trusted repositories.": "Bruk høyst 256 klarerte prosjekter.",
   "Trusted repositories must be absolute paths.": "Klarerte prosjekter må være absolutte stier.",
   "Trust isn't available for this repository's filesystem.": "Klarering er ikke tilgjengelig for filsystemet dette prosjektet ligger på.",
@@ -202,8 +199,48 @@
     "one": "Hentet %1 prosjekt",
     "other": "Hentet %1 prosjekter"
   },
+  "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row.": {
+    "one": "Ikke hentet: %1. «Hent alle» henter bare klarerte prosjekter; hent det fra raden.",
+    "other": "Ikke hentet: %1. «Hent alle» henter bare klarerte prosjekter; hent hvert av dem fra raden sin."
+  },
   "This plugin's helper isn't available for this CPU.": "Hjelpeprogrammet til denne utvidelsen er ikke tilgjengelig for denne prosessoren.",
   "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json.": "Prosjektmappene som er lagret i shell.json, er ugyldige, så ingen mapper sjekkes. Rett dem i shell.json.",
   "The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.": "De klarerte prosjektene som er lagret i shell.json, er ugyldige, så ingen prosjekter er klarert. Rett listen i shell.json.",
-  "The saved list in shell.json isn't valid, so it wasn't replaced.": "Den lagrede listen i shell.json er ugyldig, så den ble ikke erstattet."
+  "The saved list in shell.json isn't valid, so it wasn't replaced.": "Den lagrede listen i shell.json er ugyldig, så den ble ikke erstattet.",
+  "Pull all": "Hent alle",
+  "%1 repositories aren't trusted yet": {
+    "one": "%1 prosjekt er ikke klarert ennå",
+    "other": "%1 prosjekter er ikke klarert ennå"
+  },
+  "Trusting a repository lets its own Git settings run programs: hooks, filters, and credential and SSH commands. Pull all then pulls it as Git does in a terminal, and automatic checks and fetches use its settings too, in a sandbox that can only write to its Git folder. Trust stays with the repository at this path; you can remove it in Settings.": "Når du klarerer et prosjekt, kan prosjektets egne Git-innstillinger kjøre programmer: hooks, filtre og kommandoer for innlogging og SSH. «Hent alle» henter det da slik Git gjør i en terminal, og automatiske sjekker og hentinger bruker også innstillingene, i en sandkasse som bare kan skrive til prosjektets Git-mappe. Klareringen gjelder prosjektet på denne stien; du kan fjerne den i Innstillinger.",
+  "Skip": "Hopp over",
+  "Trust and pull": "Klarer og hent",
+  "%1 not trusted yet": {
+    "one": "%1 er ikke klarert ennå",
+    "other": "%1 er ikke klarert ennå"
+  },
+  "Trusted repositories": "Klarerte prosjekter",
+  "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.": "Klarerte prosjekter kjører sine egne Git-innstillinger. Slå på klarering her for Git LFS-prosjekter; «Hent alle» spør før det henter andre.",
+  "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatiske sjekker og hentinger kjører Git uten prosjektets egne innstillinger, filtre og hooks, så ingenting i et prosjekt kan kjøre kode bare ved å ligge i disse mappene. For Git LFS betyr det at filer du har endret kan vises som endret til Git oppdaterer. Et klarert prosjekt kjører sine egne Git-innstillinger, også LFS, under automatiske sjekker og hentinger (i en sandkasse som bare kan skrive til prosjektets Git-mappe), så tellingene blir nøyaktige, og «Hent alle» henter det slik Git gjør i en terminal. «Hent alle» spør før det henter et prosjekt som ikke er klarert. Klareringen gjelder prosjektet på akkurat den stien; flytter eller gir du det nytt navn, forsvinner klareringen.",
+  "%1 · not found": "%1 · ikke funnet",
+  "The repositories changed, so Pull all didn't start. Try Pull all again.": "Prosjektene endret seg, så «Hent alle» startet ikke. Prøv «Hent alle» igjen.",
+  "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.": "%1 ble ikke hentet: «Hent alle» trenger bubblewrap (bwrap) for å hente trygt; hent det fra raden.",
+  "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.": "%1 ble ikke hentet: «Hent alle» fikk ikke startet sandkassen sin (bubblewrap); hent det fra raden.",
+  "Trust saved; Pull all didn't start. Try Pull all again.": "Klareringen er lagret, men «Hent alle» startet ikke. Prøv «Hent alle» igjen.",
+  "Closing now cancels Pull all, but the trust is still saved.": "Lukker du nå, avbrytes «Hent alle», men klareringen lagres likevel.",
+  "Trust needs bubblewrap (bwrap) and a filesystem that records when a folder was created. Pull each of them from its row.": {
+    "one": "Klarering krever bubblewrap (bwrap) og et filsystem som registrerer når en mappe ble opprettet. Hent det fra raden.",
+    "other": "Klarering krever bubblewrap (bwrap) og et filsystem som registrerer når en mappe ble opprettet. Hent hvert av dem fra raden sin."
+  },
+  "%1 repositories can't be trusted, so Pull all won't pull them": {
+    "one": "%1 prosjekt kan ikke klareres, så «Hent alle» henter det ikke",
+    "other": "%1 prosjekter kan ikke klareres, så «Hent alle» henter dem ikke"
+  },
+  "%1 repositories can't be trusted, so Pull all didn't pull them; pull each from its row.": {
+    "one": "%1 prosjekt kan ikke klareres, så «Hent alle» hentet det ikke; hent det fra raden.",
+    "other": "%1 prosjekter kan ikke klareres, så «Hent alle» hentet dem ikke; hent hvert av dem fra raden sin."
+  },
+  "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.": "%1 ble ikke hentet: Git ville arbeidet i en annen mappe enn den som vises; hent det fra raden.",
+  "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.": "%1 ble ikke hentet: «Hent alle» fikk ikke sjekket hvilken mappe Git ville arbeidet i; hent det fra raden.",
+  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Klareringen er lagret, men prosjektene endret seg, så «Hent alle» startet ikke. Prøv «Hent alle» igjen."
 }

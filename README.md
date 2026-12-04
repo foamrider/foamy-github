@@ -27,8 +27,28 @@ omarchy plugin add https://github.com/foamrider/foamy-github.git --enable
 4. A repository's arrows push or pull; the terminal button (or Enter) opens it in lazygit.
 5. **Pull all** (the arrow onto a line left of the cog, or `p`) pulls every repository a row's
    pull arrow would: behind, with no local changes and nothing to push. It shows only when
-   there is something to pull. They are pulled one at a time; the title shows the count pulled,
-   and the warning line under it anything that failed, until the next push, pull or fetch.
+   there is something to pull. They are pulled one at a time, and only repositories you
+   [trust](#per-repository-trust). When some of them aren't trusted yet, Pull all first
+   names them (label and path), says what trust means, and asks: **Trust and pull** saves
+   trust for exactly those repositories and pulls everything, **Skip** pulls only the
+   trusted ones, and Back or Esc (or closing the popup) pulls nothing. Before an answer,
+   closing saves nothing. After **Trust and pull**, closing cancels only the pull: the
+   save still ends, and the warning line says either that it failed or "Trust saved;
+   Pull all didn't start" (the prompt says this while it waits). The prompt also names
+   the repositories that can't be trusted (no identity, see below); Pull all leaves
+   them out either way; when no prompt opens, the warning line counts them. The answer
+   applies to the repositories the prompt was opened for: if they or the repository
+   folders change before Pull all starts, the warning line explains why the pull did not start.
+   Changing folders closes an open prompt as soon as its pending save ends, or immediately
+   when there is no pending save. After **Trust and pull**, Pull all starts once
+   its own save succeeded, the panel's settings hold the new trust, and a status check
+   with it has run; when the settings don't show the new trust within 10 seconds, Pull
+   all doesn't start ("Trust saved; Pull all didn't start") and you can run it again.
+   After **Skip**, it starts once a running check ends. Each
+   repository is asked about once; its tooltip counts those not trusted yet. The
+   title shows the count pulled, and the warning line under it the repositories left out
+   ("Not pulled: …"; pull each with its own arrow) and anything that failed, until the
+   next push, pull or fetch.
 
 The popup lists repositories that need attention: ahead, behind, changed, or
 whose last fetch failed. A failed fetch is shown on the repository's row, in
@@ -54,7 +74,7 @@ IPC: `omarchy-shell foamy.github open|close|toggle|settings|refresh|status`
 | Detect changes automatically | on | Updates through filesystem notifications (inotify); recommended |
 | Refresh every | 30 seconds | Timed refresh; with automatic detection it is only the fallback. **Off** turns polling off |
 | Fetch remotes every | 15 minutes | Background `git fetch` of every repository |
-| Git LFS: trust per repository | none | Shown only when a Git LFS repository is found. See [Trust model](#trust-model) |
+| Trusted repositories | none | Shown when a Git LFS repository or a trusted repository is found. See [Per-repository trust](#per-repository-trust) |
 
 Settings save in place (`bar.shell.updateEntryInline`, else `omarchy bar set`).
 A missing or out-of-range value (say, hand-edited) reads as its default.
@@ -202,17 +222,69 @@ shows an error on its row instead of downloading it. Your global
 `core.hooksPath` hooks don't run for automatic commands. Files tracked with Git LFS that you touched can count as
 changed until Git refreshes its index. **Push and pull** are explicit actions
 on one repository and run with its normal Git config and hooks, exactly like
-`git push` in a terminal. An explicit pull has a 30-minute deadline for fetching
+`git push` in a terminal. **Pull all** pulls repositories you didn't pick one
+by one, so it runs that config only in a repository with a saved approval
+(its path and identity) for its current identity; the earlier global switch
+is not one. The helper checks this for each repository right before its
+pull, from a fresh pin, with the trust of that moment: trust taken away
+during Pull all applies to the repositories still queued. Before it starts,
+Pull all asks about the repositories that aren't trusted yet (see Use, step
+5). A repository that still isn't trusted (you chose Skip, or its identity
+changed) is left out without running Git, and the warning line names it. A
+repository without an identity can't be trusted: it is left out too, and the
+warning line gives how many there were. Without bubblewrap, or when the pull's own namespace
+can't start, Pull all pulls nothing and says that instead. A trusted one is pulled like a row's pull, but every
+Git command of that step runs through the pin: the pull in a namespace where
+the pinned directories are bound over their paths and the rest of the system
+stays as it is, and the reads after it (the commit count) in the read-only
+one, without lazy fetches. The pull never enters submodules
+(`--no-recurse-submodules`, whatever `fetch.recurseSubmodules` or
+`submodule.recurse` say): trust covers one repository. A checkout swapped in
+at the path before the step's last check is refused ("The repository changed
+during the check"); one swapped in after it, until the pull's namespace is
+set up, or after the pull, is neither pulled nor read. For a repository with
+a plain `.git` directory, Git starts in the pinned worktree (bubblewrap's
+`--chdir`) and gets no path to it, so a rename while the pull runs mostly
+doesn't redirect it. Short windows remain: between setting up the namespace
+and the `--chdir`, and when `git pull` and the `git merge` it runs start,
+since Git then changes into its worktree again by its absolute name. A
+linked worktree or a separate Git directory needs `GIT_DIR`,
+`GIT_COMMON_DIR` and `GIT_WORK_TREE`, which are path names: Git resolves them
+again during the pull, so a rename of the checkout or a parent folder while
+the pull runs can redirect what it reads or writes later. Only a process
+that can rename the checkout or a parent folder can use these windows, and
+such a process already acts as you; a repository's content or a remote
+can't. Git also follows a `.git` replaced inside the approved checkout after
+the namespace is set up; that needs write access inside the checkout. None
+of Git's repository-local variables (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE` and the rest of `git rev-parse --local-env-vars`) is
+inherited by any of the helper's Git commands; each command names its
+repository itself. Your own `GIT_CONFIG_COUNT` settings are kept. Before
+the checks, Pull all asks Git where it would work, started exactly as the
+pull starts (same namespace, binds, directory and environment), and goes on
+only when Git names the pinned worktree and Git directory. Otherwise (for
+example a `core.worktree` in the repository's config, which would send the
+pull to another folder than the one checked) the warning line says that Git
+would work in another folder; when Git can't answer, it says Pull all
+couldn't check. Either way nothing is pulled.
+Each step carries only its own approval: its path at the identity Pull all
+started with, so a checkout swapped in and approved while Pull all runs
+isn't pulled. An explicit pull has a 30-minute deadline for fetching
 and checking out large Git LFS files. If a pull is interrupted, inspect the
 working tree in lazygit before retrying.
 
 Requires Git 2.31 or later (`GIT_CONFIG_COUNT`); `--no-auto-maintenance`
 needs 2.29.
 
-### Per-repository trust (Git LFS)
+### Per-repository trust
 
-Trust is per repository. It only matters for repositories that use Git LFS,
-because there the hardened checks can't run LFS's own filter. A repository
+Trust is per repository. The panel offers it in two places: on the rows of
+repositories that use Git LFS, because there the hardened checks can't run
+LFS's own filter, and in **Pull all**, which pulls only trusted repositories
+and asks before it meets others. **Trust and pull** saves each listed
+repository's trust at the identity the prompt was built from; if a repository
+changes after that, the helper refuses its pull. The prompt closes, saving
+nothing, when the list it shows changes while it is open. A repository
 counts as using LFS when its top-level `.gitattributes` (or the Git
 directory's `info/attributes`) sets `filter=lfs`, or it has a top-level
 `.lfsconfig`. Detection is a few bounded, no-follow file reads: no Git
@@ -229,12 +301,14 @@ seen.
   **Trust this repository** button. Click the button again to fold the note.
 - **Trusted:** a quiet **LFS** chip replaces the button. That repository runs its
   own Git config, including LFS, hooks and filters, in automatic checks and
-  fetches, so its counts are exact.
-- **Settings → Git LFS** lists only LFS repositories, each with a toggle; the
-  (i) beside the title opens the full explanation inline. The section is
-  hidden when none is found. Trust you gave a repository that no
-  longer uses LFS, or that isn't found anymore, is kept as it is, not deleted;
-  it just isn't listed.
+  fetches, so its counts are exact, and Pull all pulls it.
+- **Settings → Trusted repositories** lists every LFS repository found,
+  every other repository found that is trusted, and every other saved
+  approval, marked "not found" (its checkout is missing, offline or
+  replaced), each with a toggle; the (i) beside the title opens the full
+  explanation inline. A toggle turns trust on only for an LFS repository; for
+  the others it only removes trust (the next Pull all asks again). The
+  section is hidden when there is nothing to list.
 
 If `repositoryFolders` or `trustedRepositories` in `shell.json` was edited
 into a shape the widget can't read, that list counts as empty (no folders
@@ -258,14 +332,17 @@ the Settings row say so and stay untrusted. The identity offered is the one of t
 check actually inspected (its pin). When you trust a repository, the panel
 pins it again and saves trust only if the identity still matches; otherwise
 it says "Repository changed; refresh and try again" and saves nothing.
-Repositories that don't use LFS never show any of this.
+Repositories that don't use LFS show none of the row's LFS controls.
 
 **From the earlier global switch:** if you had turned on **Trust repository
 config** (an earlier build of 1.1) for all repositories, the panel migrates it
 once. After
 the first complete scan, the LFS repositories found then become trusted and
-the global switch is cleared. Non-LFS repositories lose nothing visible: trust
-only changed fsmonitor speed and hooks for them.
+the global switch is cleared. The switch was never an approval for Pull all:
+before the migration, Pull all asks about every repository without a saved
+approval. The repositories the migration converts count as approved, since
+the switch was your approval of their configuration: Pull all pulls them
+without asking.
 
 ## Limits
 
@@ -404,7 +481,8 @@ bash tests/stress.sh                               # the unit suite, 40 runs, 4 
 bash tests/kit-check.sh
 python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language switching (the kit's catalog check)
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
-python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step (also in Norwegian), and opening lazygit
+python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
+python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow and a failed save, saves queued behind other saves of the list, the legacy switch and its migration, and removing trust in Settings
 python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
 python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
 python3 tests/runtime-stored.py                    # an invalid folder or trust list in shell.json is named and kept

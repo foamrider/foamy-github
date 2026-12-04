@@ -23,9 +23,6 @@ GithubView.qml: missing-property: Member "lastError" not found on type "QObject"
 GithubView.qml: missing-property: Member "lastError" not found on type "QObject" | text: !root.service ? "" : root.service.lastError !== "" ? FoamyI18n.t(root.service.lastError) : root.lastSyncText + " · " + FoamyI18n.t("remote state may be st
 GithubView.qml: missing-property: Member "lastError" not found on type "QObject" | text: !root.service ? "" : root.service.lastError !== "" ? FoamyI18n.t(root.service.lastError) : root.lastSyncText + " · " + FoamyI18n.t("remote state may be st
 GithubView.qml: missing-property: Member "lastError" not found on type "QObject" | visible: !!root.service && (root.service.lastError !== "" || root.sync.stale)
-GithubView.qml: missing-property: Member "lfsRepos" not found on type "QObject" | readonly property var lfsRepositories: service && service.lfsRepos ? service.lfsRepos : []
-GithubView.qml: missing-property: Member "lfsRepos" not found on type "QObject" | readonly property var lfsRepositories: service && service.lfsRepos ? service.lfsRepos : []
-GithubView.qml: missing-property: Member "pullAll" not found on type "QObject" | service.pullAll()
 GithubView.qml: missing-property: Member "pullRepository" not found on type "QObject" | onClicked: root.service.pullRepository(repoRow.repo)
 GithubView.qml: missing-property: Member "pullableRepos" not found on type "QObject" | readonly property int pullableCount: service && service.pullableRepos ? service.pullableRepos.length : 0
 GithubView.qml: missing-property: Member "pullableRepos" not found on type "QObject" | readonly property int pullableCount: service && service.pullableRepos ? service.pullableRepos.length : 0
