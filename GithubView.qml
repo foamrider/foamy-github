@@ -29,6 +29,17 @@ PanelKeyCatcher {
   // The stored list is invalid (the Panel says why): its editor is locked.
   property bool foldersLocked: false
   property bool trustLocked: false
+  // Pull all's trust prompt (the Panel's): the repositories it asks about
+  // ([{ label, path, identity }]) or null, and its save state.
+  property var trustPrompt: null
+  // Pullable repositories without an identity, named apart in the prompt.
+  property var trustPromptUnapprovable: []
+  // Every found repository and those Pull all would ask about; the panel
+  // passes them from Service.
+  property var allRepositories: []
+  property var untrustedPullable: []
+  property bool trustPromptSaving: false
+  property string trustPromptError: ""
   property double now: Date.now()
 
   signal closeRequestedByView
@@ -43,6 +54,9 @@ PanelKeyCatcher {
   signal switchPanelRequested(int direction)
   signal repositoryRequested(var repo)
   signal trustRequested(var repo, bool trusted)
+  signal pullAllRequested
+  // "trust", "skip" or "cancel"
+  signal trustPromptAnswered(string answer)
 
   readonly property var repos: service ? service.affectedRepos : []
   readonly property var totals: service ? service.totals : Model.defaultStatus().totals
@@ -76,12 +90,15 @@ PanelKeyCatcher {
   // The repository (path) whose Git LFS note is open under its row: one at a time.
   property string lfsNotePath: ""
   readonly property int pullableCount: service && service.pullableRepos ? service.pullableRepos.length : 0
+  // Of those, the ones Pull all asks about first.
+  readonly property int untrustedCount: untrustedPullable ? untrustedPullable.length : 0
+  readonly property bool prompting: trustPrompt !== null && !editingSettings
   readonly property bool showPullAll: pullableCount > 0 || (!!service && service.pullingAll)
   readonly property int pullAllStop: showPullAll ? stops.count : -1
   readonly property int settingsStop: stops.count + (showPullAll ? 1 : 0)
   readonly property int refreshStop: settingsStop + 1
   readonly property var trustedList: Model.trustedRepositories(settings)
-  readonly property var lfsRepositories: service && service.lfsRepos ? service.lfsRepos : []
+  readonly property var trustRepositories: Model.trustListRepos(allRepositories, trustedList)
   readonly property string healthText: {
     if (!service)
       return ""
@@ -107,8 +124,8 @@ PanelKeyCatcher {
   readonly property string lastSyncText: FoamyI18n.t("Last remote sync %1", [Model.relativeTime(sync.lastSuccess, now, FoamyI18n.t)])
 
   implicitWidth: FoamyStyle.popupWidth
-  implicitHeight: editingSettings ? settingsPage.implicitHeight : list.contentHeight
-  blocked: editingSettings
+  implicitHeight: editingSettings ? settingsPage.implicitHeight : prompting ? trustPage.implicitHeight : list.contentHeight
+  blocked: editingSettings || prompting
 
   // rows (+ LFS, trust), pull all, settings, refresh
   FoamyCursor {
@@ -137,6 +154,19 @@ PanelKeyCatcher {
   onOpenedChanged: if (!opened) {
     cursor.reset()
     lfsNotePath = ""
+  }
+  // The prompt starts with the keys on its question, not on a button: the
+  // key or click that opened it (held, repeated or doubled) can't answer it.
+  // As it hides, the keys come back to the list.
+  onPromptingChanged: {
+    if (prompting) {
+      trustPage.resetScroll()
+      Qt.callLater(function () {
+        if (root.prompting)
+          promptQuestion.forceActiveFocus()
+      })
+    } else if (opened && !editingSettings)
+      root.forceActiveFocus()
   }
   // When Settings hides, FoamyPopup gives the keys back to this view.
   onEditingSettingsChanged: if (editingSettings) {
@@ -196,9 +226,9 @@ PanelKeyCatcher {
   function showRefreshCursor() {
     cursor.hover(refreshStop)
   }
-  // Preview: scroll Settings to its end (the Git LFS section, when shown).
+  // Preview: scroll Settings to its end (the trust section, when shown).
   function showSettingsEnd() {
-    settingsPage.keepVisible(lfsSection.visible ? lfsSection : refreshSection)
+    settingsPage.keepVisible(trustSection.visible ? trustSection : refreshSection)
   }
 
   // byKeys: a key activated it (Enter), not the pointer.
@@ -227,9 +257,10 @@ PanelKeyCatcher {
       pullAll()
   }
 
+  // The Panel asks first when Pull all would meet untrusted repositories.
   function pullAll() {
-    if (service && !busy && pullableCount > 0)
-      service.pullAll()
+    if (service && !busy && pullableCount > 0 && !prompting)
+      root.pullAllRequested()
   }
 
   Timer {
@@ -312,7 +343,7 @@ PanelKeyCatcher {
   // ---- repository list ------------------------------------------------------------
   ListView {
     id: list
-    visible: !root.editingSettings
+    visible: !root.editingSettings && !root.prompting
     anchors.fill: parent
     clip: true
     boundsBehavior: Flickable.StopAtBounds
@@ -359,7 +390,7 @@ PanelKeyCatcher {
             objectName: "pullAllAction"
             visible: root.showPullAll
             iconName: "arrow-down-to-line"
-            tooltipText: (root.pullableCount > 0 ? FoamyI18n.tn("Pull %1 repositories", root.pullableCount) : FoamyI18n.t("Nothing to pull")) + " · P"
+            tooltipText: (root.pullableCount > 0 ? FoamyI18n.tn("Pull %1 repositories", root.pullableCount) : FoamyI18n.t("Nothing to pull")) + (root.untrustedCount > 0 ? " · " + FoamyI18n.tn("%1 not trusted yet", root.untrustedCount) : "") + " · P"
             actionEnabled: !root.busy && root.pullableCount > 0
             hasCursor: cursor.at(root.pullAllStop)
             cursorByKeys: cursor.byKeys
@@ -658,22 +689,24 @@ PanelKeyCatcher {
       }
     }
 
-    // Git LFS: per-repository trust, only when a repository using LFS was found.
-    // The long explanation is the section's (i) note, not a tooltip.
+    // Per-repository trust: the Git LFS repositories (trust is turned on
+    // here) and every other trusted repository found (trust is only removed
+    // here; Pull all asks for it). The long explanation is the section's (i)
+    // note, not a tooltip.
     FoamySettingsSection {
-      id: lfsSection
+      id: trustSection
       width: parent.width
-      visible: root.lfsRepositories.length > 0
-      title: FoamyI18n.t("Git LFS")
-      description: FoamyI18n.t("Turn on for repositories you trust. They then run their own Git LFS settings during automatic checks.")
-      info: FoamyI18n.t("Automatic checks run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches, so its counts are exact. Trust applies to the repository at that exact path; moving or renaming it removes the trust.")
+      visible: root.trustRepositories.length > 0
+      title: FoamyI18n.t("Trusted repositories")
+      description: FoamyI18n.t("Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.")
+      info: FoamyI18n.t("Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.")
       Repeater {
-        model: root.lfsRepositories
+        model: root.trustRepositories
         FoamyToggle {
           required property var modelData
-          width: lfsSection.width
+          width: trustSection.width
           label: String(modelData.label)
-          description: modelData.identity ? String(modelData.path) : FoamyI18n.t("Trust isn't available for this repository's filesystem.")
+          description: modelData.missing === true ? FoamyI18n.t("%1 · not found", [String(modelData.path)]) : modelData.identity ? String(modelData.path) : FoamyI18n.t("Trust isn't available for this repository's filesystem.")
           enabled: !!modelData.identity && !root.trustLocked
           checked: Model.isTrusted(root.trustedList, modelData)
           onClicked: root.trustRequested(modelData, !checked)
@@ -682,7 +715,159 @@ PanelKeyCatcher {
     }
   }
 
+  // ---- Pull all's trust prompt ----------------------------------------------------------
+  // Built like a settings page: Back (or Esc) cancels. The buttons sit at
+  // its end, never under the header's Pull all action that opened it.
+  FoamySettingsPage {
+    id: trustPage
+    objectName: "githubTrustPrompt"
+    visible: root.prompting
+    width: parent.width
+    height: parent.height
+    title: FoamyI18n.t("Pull all")
+    saving: root.trustPromptSaving
+    error: root.trustPromptError
+    onBack: root.trustPromptAnswered("cancel")
+
+    Column {
+      width: parent.width
+      spacing: FoamyStyle.gapLarge
+      Text {
+        id: promptQuestion
+        objectName: "githubTrustPromptQuestion"
+        width: parent.width
+        text: FoamyI18n.tn("%1 repositories aren't trusted yet", root.trustPrompt ? root.trustPrompt.length : 0)
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.text
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.subtitle
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+      }
+      PromptList {
+        objectName: "githubTrustPromptList"
+        entries: root.trustPrompt || []
+      }
+      Text {
+        width: parent.width
+        text: FoamyI18n.t("Trusting a repository lets its own Git settings run programs: hooks, filters, and credential and SSH commands. Pull all then pulls it as Git does in a terminal, and automatic checks and fetches use its settings too, in a sandbox that can only write to its Git folder. Trust stays with the repository at this path; you can remove it in Settings.")
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.secondaryText
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.bodySmall
+      }
+      Text {
+        objectName: "githubTrustPromptUnapprovable"
+        visible: root.trustPromptUnapprovable.length > 0
+        width: parent.width
+        text: FoamyI18n.tn("%1 repositories can't be trusted, so Pull all won't pull them", root.trustPromptUnapprovable.length)
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.text
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.body
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+      }
+      PromptList {
+        objectName: "githubTrustPromptUnapprovableList"
+        visible: root.trustPromptUnapprovable.length > 0
+        entries: root.trustPromptUnapprovable
+      }
+      Text {
+        visible: root.trustPromptUnapprovable.length > 0
+        width: parent.width
+        text: FoamyI18n.tn("Trust needs bubblewrap (bwrap) and a filesystem that records when a folder was created. Pull each of them from its row.", root.trustPromptUnapprovable.length)
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.secondaryText
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.bodySmall
+      }
+      // While it waits for the save and the status check.
+      Text {
+        objectName: "githubTrustPromptSavingNote"
+        visible: root.trustPromptSaving
+        width: parent.width
+        text: FoamyI18n.t("Closing now cancels Pull all, but the trust is still saved.")
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.secondaryText
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.bodySmall
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+      }
+      Row {
+        anchors.right: parent.right
+        spacing: FoamyStyle.gap
+        FoamyButton {
+          objectName: "githubTrustPromptSkip"
+          text: FoamyI18n.t("Skip")
+          focusable: true
+          actionEnabled: !root.trustPromptSaving
+          onClicked: root.trustPromptAnswered("skip")
+        }
+        FoamyButton {
+          objectName: "githubTrustPromptTrust"
+          text: FoamyI18n.t("Trust and pull")
+          iconName: "check"
+          kind: "primary"
+          focusable: true
+          busy: root.trustPromptSaving
+          onClicked: root.trustPromptAnswered("trust")
+        }
+      }
+    }
+  }
+
   // ---- components ---------------------------------------------------------------------
+  // The prompt's repositories: label, and the path under it.
+  component PromptList: Column {
+    id: promptList
+    property var entries: []
+    width: parent.width
+    spacing: FoamyStyle.gap
+    Repeater {
+      model: promptList.entries
+      Column {
+        required property var modelData
+        width: parent.width
+        spacing: FoamyStyle.gapTiny
+        Accessible.role: Accessible.ListItem
+        Accessible.name: String(modelData.label)
+        Accessible.description: String(modelData.path)
+        Text {
+          width: parent.width
+          text: String(parent.modelData.label)
+          textFormat: Text.PlainText
+          wrapMode: Text.WrapAnywhere
+          horizontalAlignment: Text.AlignLeft
+          color: FoamyPalette.text
+          font.family: FoamyStyle.fontFamily
+          font.pixelSize: FoamyStyle.font.body
+          font.weight: Font.DemiBold
+        }
+        Text {
+          width: parent.width
+          text: String(parent.modelData.path)
+          textFormat: Text.PlainText
+          wrapMode: Text.WrapAnywhere
+          horizontalAlignment: Text.AlignLeft
+          color: FoamyPalette.secondaryText
+          font.family: FoamyStyle.fontFamily
+          font.pixelSize: FoamyStyle.font.bodySmall
+        }
+      }
+    }
+  }
   component SummaryCount: Row {
     property int value: 0
     property string label: ""

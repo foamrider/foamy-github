@@ -1,5 +1,6 @@
 //! Fetching (automatic, all repositories) and push/pull (explicit, one).
 
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -379,17 +380,47 @@ pub fn synchronize(folders: &[Folder], trust: &Trust) -> Result<Obj> {
     Ok(payload)
 }
 
+/// A read in a pinned trusted repository: its own config, inside the pin's
+/// read-only namespace, and never a lazy fetch of missing objects (which
+/// would run the repository's transport); "" on any failure.
+fn pinned_text(repo: &[u8], pin: &Pin, args: &[&[u8]]) -> Vec<u8> {
+    let env = [(OsString::from("GIT_NO_LAZY_FETCH"), OsString::from("1"))];
+    match git::run_git(&Run::new(repo, args).config(&[]).env(&env).pin(Some(pin))) {
+        Ok(finished) if finished.success() => pystr::strip_bytes(&finished.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// Exactly two absolute paths, one per line (`rev-parse` naming a
+/// worktree and a Git directory).
+fn is_two_paths(output: &[u8]) -> bool {
+    let Some(body) = output.strip_suffix(b"\n") else {
+        return false;
+    };
+    let lines: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
+    lines.len() == 2 && lines.iter().all(|line| line.first() == Some(&b'/'))
+}
+
 fn message(text: impl Into<Vec<u8>>, ok: bool) -> Obj {
     Obj::new().with("ok", ok).with("message", text.into())
 }
 
+/// The catalog key of a Pull all step left out because the repository isn't
+/// trusted; plural, since the panel names every such repository in one text.
+const NOT_TRUSTED_KEY: &str =
+    "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row.";
+
 /// `push` / `pull` of one tracked repository, after a fresh status check.
+/// `pull-all` is one Pull all step: a pull that runs only in a repository
+/// trusted at its current identity, since nobody chose this repository.
 pub fn repository_action(
     mode: &str,
     path: &[u8],
     folders: &[Folder],
     trust: &Trust,
 ) -> Result<Obj> {
+    let bulk = mode == "pull-all";
+    let mode = if bulk { "pull" } else { mode };
     let requested = paths::realpath(path);
     let repo = status::collect_repositories(folders)?
         .into_iter()
@@ -402,7 +433,6 @@ pub fn repository_action(
     };
     write_marker()?;
     let _marker = Marker;
-    let row = status::repository_status(&repo, trust, None);
     let label = &repo.label;
     // A text that names the repository: in English, and as its catalog key
     // with the label, which the panel shows in its own language.
@@ -410,6 +440,85 @@ pub fn repository_action(
         message([label.as_slice(), suffix.as_bytes()].concat(), ok)
             .with("key", format!("%1{suffix}"))
             .with("values", vec![Json::from(label.clone())])
+    };
+    // `git pull` runs the repository's own config (hooks, filters, ssh and
+    // credential commands). Pull all runs it only where the user trusts the
+    // repository at the identity of the directories opened now; otherwise no
+    // Git command runs. Every Git command of the step then goes through that
+    // pin, never through the path's name again: a checkout swapped in at the
+    // path is neither checked, nor pulled, nor counted.
+    let pinned = if bulk {
+        // Without bubblewrap there is no pin, so no identity to approve.
+        if pin::bwrap().is_none() {
+            return Ok(said(
+                " was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.",
+                false,
+            ));
+        }
+        match status::trusted_pin(&repo.path, &trust.approvals()) {
+            Ok(Some(pin)) => Some(Arc::new(pin)),
+            Ok(None) => {
+                let text = [
+                    b"Not pulled: ".as_slice(),
+                    label,
+                    b". Pull all pulls only trusted repositories; pull it from its row.",
+                ]
+                .concat();
+                return Ok(message(text, false)
+                    .with("skipped", true)
+                    .with("operation", mode)
+                    .with("key", NOT_TRUSTED_KEY)
+                    .with("values", vec![Json::from(label.clone())])
+                    .with("count", 1u64));
+            }
+            Err(error) => return Ok(message(error.text(), false)),
+        }
+    } else {
+        None
+    };
+    // The pull's own namespace (the host writable) can fail where the
+    // read-only one works: say so before any Git command runs.
+    if pinned.is_some() && !pin::pull_sandbox_works() {
+        return Ok(said(
+            " was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.",
+            false,
+        ));
+    }
+    let read_pin = pinned.as_deref().map(Pin::read_only);
+    let pull_pin = pinned.as_deref().map(Pin::for_pull);
+    // Where the pull would work, asked of Git started exactly as the pull
+    // starts (same namespace, binds, directory and environment): only the
+    // pinned worktree and Git directory, which the checks below inspect,
+    // let it go on. Any other answer, output or exit leaves it out.
+    if let Some(pin) = &pull_pin {
+        let check = Run::new(
+            &repo.path,
+            &[b"rev-parse", b"--show-toplevel", b"--absolute-git-dir"],
+        )
+        .config(&[])
+        .pin(Some(pin));
+        let (worktree, git_dir) = pin.work_paths();
+        let expected = [worktree.as_slice(), b"\n", &git_dir, b"\n"].concat();
+        let answer = git::run_git(&check);
+        match &answer {
+            Ok(done) if done.success() && done.stdout == expected => {}
+            Ok(done) if done.success() && is_two_paths(&done.stdout) => {
+                return Ok(said(
+                    " was not pulled: Git would work in another folder than the one shown; pull it from its row.",
+                    false,
+                ));
+            }
+            _ => {
+                return Ok(said(
+                    " was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.",
+                    false,
+                ));
+            }
+        }
+    }
+    let row = match &pinned {
+        Some(pin) => status::pinned_status(&repo, pin.clone()),
+        None => status::repository_status(&repo, trust, None),
     };
     if !row.complete {
         return Ok(message(row.error, false));
@@ -435,14 +544,35 @@ pub fn repository_action(
         if row.ahead > 0 && row.behind > 0 {
             return Ok(said(" has diverged; open lazygit to resolve it", false));
         }
-        (vec![b"pull", b"--ff-only"], 0)
+        // Trust covers one repository, never its submodules: a Pull all step
+        // doesn't enter them (Git's on-demand fetch, `submodule.recurse`).
+        if bulk {
+            (vec![b"pull", b"--ff-only", b"--no-recurse-submodules"], 0)
+        } else {
+            (vec![b"pull", b"--ff-only"], 0)
+        }
+    };
+    let text = |args: &[&[u8]]| match &read_pin {
+        Some(pin) => pinned_text(&repo.path, pin, args),
+        None => git::command_text(&repo.path, args),
     };
     let before_head = if mode == "pull" {
-        git::command_text(&repo.path, &[b"rev-parse", b"HEAD"])
+        text(&[b"rev-parse", b"HEAD"])
     } else {
         Vec::new()
     };
-    // An explicit push/pull runs with the repository's own config, as in a terminal.
+    // Refuse when the path no longer holds the pinned checkout (a stat, no
+    // Git): the user approved the repository they saw there.
+    if let Some(pin) = &pinned
+        && pin::repository_identity(&repo.path) != pin.identity
+    {
+        return Ok(message(
+            "The repository changed during the check. Try Refresh again.",
+            false,
+        ));
+    }
+    // An explicit push/pull, and a Pull all step in a trusted repository, runs
+    // with the repository's own config, as in a terminal.
     let timeout = if mode == "pull" {
         PULL_TIMEOUT_SECONDS
     } else {
@@ -451,7 +581,8 @@ pub fn repository_action(
     let result = git::run_git(
         &Run::new(&repo.path, &arguments)
             .timeout(timeout)
-            .config(&[]),
+            .config(&[])
+            .pin(pull_pin.as_ref()),
     );
     let failure = match result {
         Ok(completed) if completed.success() => None,
@@ -468,13 +599,13 @@ pub fn repository_action(
             .with("message", reason));
     }
     if mode == "pull" && !before_head.is_empty() {
-        let after_head = git::command_text(&repo.path, &[b"rev-parse", b"HEAD"]);
+        let after_head = text(&[b"rev-parse", b"HEAD"]);
         if !after_head.is_empty()
             && before_head.iter().all(u8::is_ascii_hexdigit)
             && after_head.iter().all(u8::is_ascii_hexdigit)
         {
             let range = [before_head.as_slice(), b"..", &after_head].concat();
-            let pulled = git::command_text(&repo.path, &[b"rev-list", b"--count", &range]);
+            let pulled = text(&[b"rev-list", b"--count", &range]);
             commits = std::str::from_utf8(&pulled)
                 .ok()
                 .and_then(|text| text.parse().ok())

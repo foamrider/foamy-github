@@ -229,6 +229,29 @@ impl Finished {
     }
 }
 
+/// Git's repository-local variables (`git rev-parse --local-env-vars`),
+/// which choose the repository, worktree, index or object store. None is
+/// inherited by a Git command of this helper: each one names its repository
+/// itself (`-C`, the pin's variables, or the pin's `--chdir`). The caller's
+/// GIT_CONFIG_COUNT (with its numbered keys) is kept: it is documented
+/// command-scope config, and the helper's overrides are numbered after it.
+pub const LOCAL_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 fn build(run: &Run<'_>) -> Result<Command> {
     let landlock = if run.sandbox { pin::exec_only() } else { None };
     let mut argv: Vec<OsString> = Vec::new();
@@ -264,16 +287,25 @@ fn build(run: &Run<'_>) -> Result<Command> {
         (None, _) => argv.push("git".into()),
     }
     argv.extend(run.config.iter().cloned());
-    argv.push("-C".into());
-    argv.push(OsStr::from_bytes(run.repo).to_os_string());
+    // A pin that changes into its worktree: Git starts there, unnamed.
+    let in_worktree = run.pin.is_some_and(|pin| pin.chdir().is_some());
+    if !in_worktree {
+        argv.push("-C".into());
+        argv.push(OsStr::from_bytes(run.repo).to_os_string());
+    }
     argv.extend(run.args.iter().cloned());
 
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
+    for name in LOCAL_ENV {
+        command.env_remove(name);
+    }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(pin) = run.pin {
+    if let Some(pin) = run.pin
+        && !in_worktree
+    {
         for (key, value) in pin.env() {
             command.env(key, value);
         }
@@ -635,6 +667,21 @@ pub fn command_text(repo: &[u8], args: &[&[u8]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_local_variable_of_git_is_cleared_but_the_callers_config_count() {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("git runs");
+        assert!(output.status.success());
+        for name in String::from_utf8(output.stdout).unwrap().lines() {
+            assert!(
+                name == "GIT_CONFIG_COUNT" || LOCAL_ENV.contains(&name),
+                "{name} is inherited by the helper's Git commands"
+            );
+        }
+    }
 
     fn failed(stderr: &[u8], stdout: &[u8]) -> Finished {
         Finished {

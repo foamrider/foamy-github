@@ -83,6 +83,27 @@ pub fn bwrap() -> Option<&'static Bwrap> {
         .as_ref()
 }
 
+static PULL_BWRAP: OnceLock<Option<Bwrap>> = OnceLock::new();
+
+/// The namespace of a Pull all step's `git pull` in a trusted repository:
+/// the host as it is (writable, devices included, as in a terminal), with
+/// the pinned directories bound over their paths, so the pull reaches
+/// exactly the checkout that was checked and nothing swapped in by name.
+fn pull_bwrap() -> Option<&'static Bwrap> {
+    PULL_BWRAP
+        .get_or_init(|| {
+            Bwrap::find()
+                .map(|bwrap| bwrap.arg("--dev-bind").arg("/").arg("/").die_with_parent())
+                .filter(Bwrap::works)
+        })
+        .as_ref()
+}
+
+/// Whether a trusted pull's namespace can be set up here.
+pub fn pull_sandbox_works() -> bool {
+    pull_bwrap().is_some()
+}
+
 /// Git restricted to executing itself (Landlock).
 pub struct Sandbox {
     pub git: PathBuf,
@@ -381,6 +402,9 @@ pub struct Pin {
     /// Whether the Git and common directories are bound writable (fetch and
     /// trusted checks) or read-only (untrusted status, watch and identity).
     writable_git: bool,
+    /// A trusted pull ([`Pin::for_pull`]): the worktree bound writable too,
+    /// in the writable host namespace.
+    pull: bool,
     pub identity: String,
     /// Frozen file contents and mount destinations, after the directory binds.
     extra: Vec<(Arc<[u8]>, Vec<u8>)>,
@@ -491,6 +515,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     Ok(Some(Pin {
         binds: opened,
         writable_git,
+        pull: false,
         identity,
         extra,
         env,
@@ -563,7 +588,8 @@ impl Pin {
     /// Directory binds, ancestors first (a later bind of a parent would hide
     /// an earlier child, e.g. <common>/worktrees/<name> below <common>). The
     /// worktree is always bound read-only; the Git and common directories are
-    /// writable only when `writable_git` is set.
+    /// writable only when `writable_git` is set. A pull's pin binds all of
+    /// them writable.
     pub fn mounts(&self) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
         mounts(
             &self
@@ -572,13 +598,15 @@ impl Pin {
                 .map(|(fd, path)| (fd.as_raw_fd(), path.clone()))
                 .collect::<Vec<_>>(),
             self.writable_git,
+            self.pull,
         )
     }
 
     /// `bwrap <namespace> <ssh copy> <binds> <files> --`.
     pub fn prefix(&self, data_files: &mut Vec<File>) -> Result<Vec<OsString>> {
         self.verify_absent()?;
-        let bwrap = bwrap().ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
+        let bwrap = if self.pull { pull_bwrap() } else { bwrap() };
+        let bwrap = bwrap.ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
         let mut argv = bwrap.argv::<[&str; 0], &str>([]);
         argv.extend(ssh_config_mounts()?);
         for (option, fd, path) in self.mounts()? {
@@ -602,8 +630,35 @@ impl Pin {
             ]);
             data_files.push(file);
         }
+        if let Some(dir) = self.chdir() {
+            argv.push("--chdir".into());
+            argv.push(OsString::from_vec(dir.to_vec()));
+        }
         argv.push("--".into());
         Ok(argv)
+    }
+
+    /// For a pull in a repository whose Git directory is a plain `.git`
+    /// inside the worktree: the worktree path bubblewrap changes into, right
+    /// after binding the pinned directories there. Git then finds `.git`
+    /// from its current directory, the pinned worktree, with no `-C`,
+    /// `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` naming the path, so a
+    /// rename of the checkout during the pull doesn't redirect it. Linked
+    /// worktrees and separate Git directories keep the names (`None`).
+    pub fn chdir(&self) -> Option<&[u8]> {
+        let plain = self.binds.len() == 2
+            && self.extra.is_empty()
+            && self.binds[1].1 == paths::join(&self.binds[0].1, b".git");
+        (self.pull && plain).then_some(self.binds[0].1.as_slice())
+    }
+
+    /// The worktree and Git directory a pull in this pin must work in, as
+    /// Git names them (symlinks resolved; bubblewrap binds through them).
+    pub fn work_paths(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            paths::realpath(&self.binds[0].1),
+            paths::realpath(&self.binds[1].1),
+        )
     }
 
     pub fn fds(&self) -> Vec<RawFd> {
@@ -624,6 +679,17 @@ impl Pin {
     pub fn read_only(&self) -> Pin {
         Pin {
             writable_git: false,
+            pull: false,
+            ..self.clone()
+        }
+    }
+
+    /// A view of this pin for `git pull` in a trusted repository: the same
+    /// opened directories, all writable, in the writable host namespace.
+    pub fn for_pull(&self) -> Pin {
+        Pin {
+            writable_git: true,
+            pull: true,
             ..self.clone()
         }
     }
@@ -632,13 +698,14 @@ impl Pin {
 fn mounts(
     binds: &[(RawFd, Vec<u8>)],
     writable_git: bool,
+    writable_worktree: bool,
 ) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
     let mut entries: Vec<(&'static str, RawFd, Vec<u8>)> = binds
         .iter()
         .enumerate()
         .map(|(index, (fd, path))| {
             (
-                if index == 0 || !writable_git {
+                if (index == 0 && !writable_worktree) || (index > 0 && !writable_git) {
                     "--ro-bind-fd"
                 } else {
                     "--bind-fd"
@@ -685,7 +752,7 @@ mod tests {
             (11, b"/r/main/.git/worktrees/wt".to_vec()),
             (12, b"/r/main/.git".to_vec()),
         ];
-        let entries = mounts(&binds, true).unwrap();
+        let entries = mounts(&binds, true, false).unwrap();
         let order: Vec<&[u8]> = entries.iter().map(|entry| entry.2.as_slice()).collect();
         assert_eq!(
             order,
@@ -694,10 +761,15 @@ mod tests {
         assert_eq!(entries[0].0, "--ro-bind-fd");
         assert_eq!(entries[1].0, "--bind-fd");
         assert_eq!(entries[2].0, "--bind-fd");
-        let ro_entries = mounts(&binds, false).unwrap();
+        let ro_entries = mounts(&binds, false, false).unwrap();
         assert!(
             ro_entries.iter().all(|entry| entry.0 == "--ro-bind-fd"),
             "read-only pins must mount worktree, commondir and gitdir with --ro-bind-fd"
+        );
+        let pull_entries = mounts(&binds, true, true).unwrap();
+        assert!(
+            pull_entries.iter().all(|entry| entry.0 == "--bind-fd"),
+            "a pull's pin must mount the worktree and its Git directories writable"
         );
     }
 

@@ -343,6 +343,15 @@ impl Trust {
         })
     }
 
+    /// Only the saved approvals (path and identity): the legacy switch,
+    /// which trusts everything without either, approves no Pull all step.
+    pub fn approvals(&self) -> Trust {
+        Trust {
+            everything: false,
+            entries: self.entries.clone(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.everything && self.entries.is_empty()
     }
@@ -677,6 +686,12 @@ fn repository_row(repo: &Repository, pin: Option<Arc<Pin>>) -> Row {
         row.error = pystr::truncate(&error.text(), 240);
     }
     row
+}
+
+/// The row of a repository already pinned as trusted: every Git command
+/// runs through `pin` (a Pull all step checks the repository it pulls).
+pub fn pinned_status(repo: &Repository, pin: Arc<Pin>) -> Row {
+    repository_row(repo, Some(pin))
 }
 
 /// One repository's row; any failure becomes this row's error. `lfs`: the

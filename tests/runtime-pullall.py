@@ -4,17 +4,22 @@ offscreen Quickshell (foamy-kit's harness) over local Git repositories.
 
   python3 tests/runtime-pullall.py
 
-Four clones of one local remote are two commits behind it: alpha, beta,
-delta and gamma, which also has two changed files; beta's origin points at
-a path that does not exist. The bar shows how many repositories are behind
-and changed, which differs from the commit and file counts. The keys walk
-the rows, Pull all, Settings and Refresh, and Pull all draws the keys'
-border. Then delta loses its upstream
-(after the status the panel shows), and Enter on Pull all pulls the three
-clean clones one after the other: beta fails with Git's error, the helper
-refuses delta with a text that names it, the queue goes on, the count and
-both failures are reported, and gamma is left alone. After a live switch
-to Norwegian, delta's refusal is in Norwegian and Git's error as it is.
+Five clones of one local remote are two commits behind it: alpha, beta,
+delta, epsilon and gamma, which also has two changed files; beta's origin
+points at a path that does not exist. All but gamma are trusted, and alpha
+and epsilon have a post-merge hook. The bar shows how many repositories are
+behind and changed, which differs from the commit and file counts. The keys
+walk the rows, Pull all, Settings and Refresh, and Pull all draws the keys'
+border. Then delta loses its upstream (after the status the panel shows),
+and Enter on Pull all pulls the four clean clones one after the other.
+Alpha's hook holds its pull while epsilon's checkout is swapped for a
+replacement (also behind, with its own hook) and the approval at that path
+becomes the replacement's. Epsilon's queued step carries only the approval
+Pull all started with, so it is left out: nothing pulled, no hook run, and
+epsilon named on the warning line. Beta fails with Git's error, the helper refuses delta with a
+text that names it, the queue goes on, the count and the rest are reported,
+and gamma is left alone. After a live switch to Norwegian, epsilon's and
+delta's texts are in Norwegian and Git's error as it is.
 Enter on gamma's row opens lazygit through uwsm-app (a stand-in that
 records its argv) with the path as its own argument. Requires
 ~/GitHub/Personal/foamy-kit (or FOAMY_KIT).
@@ -25,6 +30,7 @@ FOAMY_HOST_45."""
 import atexit
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -51,6 +57,28 @@ ShellRoot {
   property int checks: 0
   // beta's failure (Git's own text) once Pull all has reported it.
   property string betaFailure: ""
+  // Every clean clone but gamma is trusted at its identity.
+  readonly property var trusted: @TRUSTED@
+  // Lets alpha's post-merge hook, which holds alpha's pull, finish.
+  Process {
+    id: release
+    property bool done: false
+    command: ["touch", "@RELEASE@"]
+    onExited: function(exitCode) {
+      shell.check(exitCode === 0, "alpha's hook is released: exit " + exitCode)
+      done = true
+    }
+  }
+  // Swaps epsilon's checkout for the replacement (outside the folder).
+  Process {
+    id: swapEpsilon
+    property bool done: false
+    command: ["sh", "-c", 'mv "$1" "$2" && mv "$3" "$1"', "_", "@EPSILON@", "@EPSILON_OLD@", "@REPLACEMENT@"]
+    onExited: function(exitCode) {
+      shell.check(exitCode === 0, "epsilon is swapped: exit " + exitCode)
+      done = true
+    }
+  }
   FileView { id: language; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
   // delta loses its upstream after the status the panel shows, so the
   // helper's own check before pulling refuses it.
@@ -117,7 +145,7 @@ ShellRoot {
     var bar = barComponent.createObject(shell, { moduleName: "foamy.github" })
     panel = component.createObject(host, { bar: bar, width: 40, height: 34,
       settings: { repositoryFolders: [{ path: "@ROOT@", depth: 2 }], inotifyEnabled: false,
-                  refreshIntervalSec: 0, fetchIntervalSec: 86400 } })
+                  refreshIntervalSec: 0, fetchIntervalSec: 86400, trustedRepositories: trusted } })
     panel.open()
     poll.start()
   }
@@ -136,13 +164,13 @@ ShellRoot {
       var service = Plugin.Service
       var view = panel.popup.bodyItem
       if (phase === 0) {
-        if (service.repos.length < 4 || service.busy || view === null) return
+        if (service.repos.length < 5 || service.busy || view === null) return
         // A pull has its own checkout budget even when a short push would time out.
         service.actionTimeoutMs = 1
-        check(service.pullableRepos.length === 3, "three clean clones can pull: " + service.pullableRepos.length)
-        // Four repositories behind (eight commits), one changed (two files),
+        check(service.pullableRepos.length === 4, "four clean clones can pull: " + service.pullableRepos.length)
+        // Five repositories behind (ten commits), one changed (two files),
         // and the remote state unknown: nothing was fetched.
-        check(JSON.stringify(barCounts()) === JSON.stringify(["4↓", "1*", "?"]), "the bar's counts: " + JSON.stringify(barCounts()))
+        check(JSON.stringify(barCounts()) === JSON.stringify(["5↓", "1*", "?"]), "the bar's counts: " + JSON.stringify(barCounts()))
         var unknown = unknownIcons(view).concat(unknownIcons(panel))
         check(unknown.length === 0, "every icon is one the kit draws: " + JSON.stringify(unknown))
         view.moveRequested(0, 1)
@@ -153,11 +181,12 @@ ShellRoot {
         var at = cursorAt(view)
         shell.order = shell.order.concat([at])
         if (rows(view)[at]) shell.metas[at] = rows(view)[at].meta
-        if (shell.order.length < 7) { view.moveRequested(0, 1); return }
-        check(JSON.stringify(shell.order) === JSON.stringify(["alpha", "beta", "delta", "gamma", "pull all", "settings", "refresh"]),
+        if (shell.order.length < 8) { view.moveRequested(0, 1); return }
+        check(JSON.stringify(shell.order) === JSON.stringify(["alpha", "beta", "delta", "epsilon", "gamma", "pull all", "settings", "refresh"]),
           "the cursor order: " + JSON.stringify(shell.order))
         check(JSON.stringify(shell.metas) === JSON.stringify({ alpha: "main · ↓2 commits", beta: "main · ↓2 commits",
-          delta: "main · ↓2 commits", gamma: "main · ↓2 commits · 2 changed" }), "each row's status line: " + JSON.stringify(shell.metas))
+          delta: "main · ↓2 commits", epsilon: "main · ↓2 commits", gamma: "main · ↓2 commits · 2 changed" }),
+          "each row's status line: " + JSON.stringify(shell.metas))
         view.moveRequested(0, -1)
         view.moveRequested(0, -1)
         unsetUpstream.running = true
@@ -172,32 +201,50 @@ ShellRoot {
         view.textKey("p", Qt.NoModifier)
         phase = 3
       } else if (phase === 3) {
-        if (service.pullingAll || service.busy) return
-        check(service.actionStatus === "Pulled 1 repository", "count reported: " + JSON.stringify(service.actionStatus))
-        // After the status refresh that followed Pull all: beta's, then delta's.
-        var failures = service.operationError.split(" · ")
-        check(failures.length === 2 && failures[0].indexOf("missing-origin") >= 0 && failures[1] === "delta has no upstream branch",
-          "beta's and delta's failures are reported: " + service.operationError)
-        check(service.lastError === service.operationError, "the warning line shows them: " + service.lastError)
-        shell.betaFailure = failures[0]
-        check(service.pullableRepos.length === 1 && service.pullableRepos[0].label === "beta", "beta is left to pull")
-        check(JSON.stringify(Object.keys(rows(view)).sort()) === JSON.stringify(["beta", "gamma"]), "the clean clones leave the list: " + Object.keys(rows(view)))
-        // Two repositories behind, four commits.
-        check(barCounts().indexOf("2↓") >= 0, "the bar counts two behind: " + JSON.stringify(barCounts()))
-        for (var up = 0; up < 8; up++) view.moveRequested(0, -1)
-        view.moveRequested(0, 1)
-        view.moveRequested(0, 1)
-        language.setText("no\n")
+        // While alpha's hook holds its pull, epsilon's checkout is swapped
+        // for a replacement, and the approval at its path becomes the
+        // replacement's. Epsilon's queued step may pull only the identity
+        // Pull all started with, so it must leave the path out.
+        check(service.pullingAll && service.pullAllResult.current === "alpha", "alpha is pulled first")
+        swapEpsilon.running = true
+        phase = 31
+      } else if (phase === 31) {
+        if (!swapEpsilon.done) return
+        panel.settings = Object.assign({}, panel.settings, { trustedRepositories: shell.trusted.map(function(entry) {
+          return entry.path === "@EPSILON@" ? { path: entry.path, identity: "@REPLACEMENT_ID@" } : entry
+        }) })
+        check(service.trustArguments.indexOf("@REPLACEMENT_ID@") >= 0, "the replacement is approved: " + service.trustArguments)
+        release.running = true
         phase = 4
       } else if (phase === 4) {
-        // The kept failures follow the switch: delta's refusal in
-        // Norwegian, Git's error as it is.
-        if (Kit.FoamyI18n.language !== "no") return
-        check(service.operationError === shell.betaFailure + " · @DELTA_NO@", "the failures in Norwegian: " + service.operationError)
-        check(cursorAt(view) === "pull all", "Pull all stays while beta can pull: " + cursorAt(view))
-        view.moveRequested(0, -1)
+        if (!release.done || service.pullingAll || service.busy) return
+        check(service.actionStatus === "Pulled 1 repository", "count reported: " + JSON.stringify(service.actionStatus))
+        // After the status refresh that followed Pull all: epsilon left
+        // out, then beta's and delta's failures.
+        var failures = service.operationError.split(" · ")
+        check(failures.length === 3 && failures[0] === "Not pulled: epsilon. Pull all pulls only trusted repositories; pull it from its row."
+          && failures[1].indexOf("missing-origin") >= 0 && failures[2] === "delta has no upstream branch",
+          "epsilon left out, beta's and delta's failures are reported: " + service.operationError)
+        check(service.lastError === service.operationError, "the warning line shows them: " + service.lastError)
+        shell.betaFailure = failures[1]
+        check(JSON.stringify(service.pullableRepos.map(function(repo) { return repo.label })) === JSON.stringify(["beta", "epsilon"]),
+          "beta and epsilon are left to pull")
+        check(JSON.stringify(Object.keys(rows(view)).sort()) === JSON.stringify(["beta", "epsilon", "gamma"]), "the pulled clones leave the list: " + Object.keys(rows(view)))
+        // Three repositories behind.
+        check(barCounts().indexOf("3↓") >= 0, "the bar counts three behind: " + JSON.stringify(barCounts()))
+        for (var up = 0; up < 8; up++) view.moveRequested(0, -1)
+        for (var down = 0; down < 3; down++) view.moveRequested(0, 1)
+        language.setText("no\n")
         phase = 5
       } else if (phase === 5) {
+        // The kept texts follow the switch: epsilon's and delta's in
+        // Norwegian, Git's error as it is.
+        if (Kit.FoamyI18n.language !== "no") return
+        check(service.operationError === "@EPSILON_NO@ · " + shell.betaFailure + " · @DELTA_NO@", "the failures in Norwegian: " + service.operationError)
+        check(cursorAt(view) === "pull all", "Pull all stays while beta and epsilon can pull: " + cursorAt(view))
+        view.moveRequested(0, -1)
+        phase = 6
+      } else if (phase === 6) {
         // Enter on gamma's row opens lazygit and closes the popup.
         check(cursorAt(view) === "gamma", "Up from Pull all: gamma's row: " + cursorAt(view))
         var gamma = rows(view).gamma
@@ -247,7 +294,7 @@ git(seed, "checkout", "-q", "-b", "main")
 git(seed, "add", "a.txt")
 git(seed, "commit", "-q", "-m", "one")
 git(seed, "push", "-q", "-u", "origin", "main")
-clones = [ROOT / name for name in ("alpha", "beta", "delta", "gamma")]
+clones = [ROOT / name for name in ("alpha", "beta", "delta", "gamma", "epsilon")]
 for clone in clones:
     git(ROOT, "clone", "-q", str(REMOTE), str(clone))
 # Two commits, so the commit counts differ from the repository counts.
@@ -257,13 +304,55 @@ for text in ("two", "three"):
 git(seed, "push", "-q")
 for clone in clones:
     git(clone, "fetch", "-q")
+# Swapped in at epsilon's path during Pull all (kept outside the folder).
+REPLACEMENT = ROOT.parent / (ROOT.name + "-replacement")
+atexit.register(shutil.rmtree, REPLACEMENT, True)
+EPSILON_OLD = ROOT.parent / (ROOT.name + "-epsilon-old")
+atexit.register(shutil.rmtree, EPSILON_OLD, True)
+git(ROOT.parent, "clone", "-q", str(REMOTE), str(REPLACEMENT))
 # beta's pull fails: its origin is gone.
 git(clones[1], "remote", "set-url", "origin", str(ROOT.parent / (ROOT.name + "-missing-origin.git")))
 (clones[3] / "local.txt").write_text("uncommitted\n")
 (clones[3] / "other.txt").write_text("uncommitted\n")
 remote_head = head(seed)
-# What the panel shows in Norwegian when the helper refuses delta's pull.
-NO_UPSTREAM = json.loads((PLUGIN / "i18n" / "no.json").read_text())["%1 has no upstream branch"].replace("%1", "delta")
+# Post-merge hooks (a trusted pull runs them): alpha's records that it ran,
+# then waits for the panel's release; epsilon's records that it ran.
+MARKS = ROOT.parent / (ROOT.name + "-marks")
+atexit.register(shutil.rmtree, MARKS, True)
+MARKS.mkdir()
+HOOKS = {
+    clones[0]: f"""#!/bin/sh
+: > '{MARKS}/alpha-hook'
+i=0
+while [ ! -e '{MARKS}/release' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+""",
+    clones[4]: f"#!/bin/sh\n: > '{MARKS}/epsilon-hook'\n",
+    REPLACEMENT: f"#!/bin/sh\n: > '{MARKS}/replacement-hook'\n",
+}
+for clone, text in HOOKS.items():
+    hook = clone / ".git/hooks/post-merge"
+    hook.write_text(text)
+    hook.chmod(0o755)
+HELPER = PLUGIN / "bin" / platform.machine() / "foamy-github-helper"
+
+
+def identity(path):
+    return subprocess.run(
+        [str(HELPER), "identity", str(path)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+REPLACEMENT_ID = identity(REPLACEMENT)
+TRUSTED = [{"path": os.path.realpath(clone), "identity": identity(clone)} for clone in clones if clone.name != "gamma"]
+if not all(entry["identity"] for entry in TRUSTED):
+    sys.exit("runtime-pullall: no repository identity (bubblewrap is needed to trust a repository)")
+NO = json.loads((PLUGIN / "i18n" / "no.json").read_text())
+# What the panel shows in Norwegian when the helper refuses delta's pull,
+# and for epsilon, which Pull all left out.
+NO_UPSTREAM = NO["%1 has no upstream branch"].replace("%1", "delta")
+NO_SKIPPED = NO["Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row."]["one"].replace(
+    "%1", "epsilon"
+)
 # Stands in for uwsm-app, so opening a repository never starts a terminal.
 FAKE_UWSM = """#!/bin/sh
 printf '%s\\0' "$@" > "$FOAMY_OUT/uwsm-args.tmp" && mv "$FOAMY_OUT/uwsm-args.tmp" "$FOAMY_OUT/uwsm-args"
@@ -271,15 +360,27 @@ printf '%s\\0' "$@" > "$FOAMY_OUT/uwsm-args.tmp" && mv "$FOAMY_OUT/uwsm-args.tmp
 
 status = 0
 for host in harness.available_hosts(what="runtime-pullall"):
-    for clone in clones:  # each host starts behind again, delta with its upstream
+    if EPSILON_OLD.exists():  # a previous host swapped epsilon: swap back
+        clones[4].rename(REPLACEMENT)
+        EPSILON_OLD.rename(clones[4])
+    for clone in [*clones, REPLACEMENT]:  # each host starts behind again, delta with its upstream
         if head(clone) == remote_head:
             git(clone, "reset", "-q", "--hard", "HEAD~2")
     git(clones[2], "branch", "-q", "--set-upstream-to=origin/main")
+    for mark in MARKS.iterdir():
+        mark.unlink()
     run = harness.Run(
         host,
         SHELL.replace("@ROOT@", str(ROOT))
         .replace("@DELTA@", str(clones[2]))
-        .replace("@DELTA_NO@", json.dumps(NO_UPSTREAM)[1:-1]),
+        .replace("@DELTA_NO@", json.dumps(NO_UPSTREAM)[1:-1])
+        .replace("@EPSILON@", TRUSTED[-1]["path"])
+        .replace("@EPSILON_OLD@", str(EPSILON_OLD))
+        .replace("@REPLACEMENT@", str(REPLACEMENT))
+        .replace("@REPLACEMENT_ID@", REPLACEMENT_ID)
+        .replace("@EPSILON_NO@", json.dumps(NO_SKIPPED)[1:-1])
+        .replace("@RELEASE@", str(MARKS / "release"))
+        .replace("@TRUSTED@", json.dumps(TRUSTED)),
         plugin=PLUGIN,
         prefix=f"foamy-github-pullall-{host}-",
         fakebin={"uwsm-app": FAKE_UWSM},
@@ -289,9 +390,16 @@ for host in harness.available_hosts(what="runtime-pullall"):
         sys.exit(f"runtime-pullall: uwsm-app resolves to {stand_in}, not the stand-in")
     run.run(timeout=60)
     pulled = [head(clone) == remote_head for clone in clones]
-    if pulled != [True, False, False, False]:
+    if pulled != [True, False, False, False, False]:
         run.ok = False
-        print(f"pulled clones {pulled}, expected [True, False, False, False]")
+        print(f"pulled clones {pulled}, expected [True, False, False, False, False]")
+    if head(EPSILON_OLD) == remote_head:
+        run.ok = False
+        print("the checkout swapped out of epsilon's path was pulled")
+    hooks = sorted(mark.name for mark in MARKS.iterdir() if mark.name.endswith("-hook"))
+    if hooks != ["alpha-hook"]:
+        run.ok = False
+        print(f"hooks that ran: {hooks}, expected alpha's only (epsilon's step carries only its own approval)")
     # Quickshell starts uwsm-app detached: it may write after qs quit.
     args_file = run.out / "uwsm-args"
     harness.wait_for(args_file.exists, timeout=10)
