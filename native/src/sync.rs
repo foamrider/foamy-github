@@ -486,6 +486,22 @@ pub fn repository_action(
     }
     let read_pin = pinned.as_deref().map(Pin::read_only);
     let pull_pin = pinned.as_deref().map(Pin::for_pull);
+    // Avoid creating a mount point at a checkout that moved during the
+    // sandbox probe. Check again after status, just before the pull.
+    let checkout_changed = || {
+        pinned
+            .as_ref()
+            .is_some_and(|pin| pin::repository_identity(&repo.path) != pin.identity)
+    };
+    let changed = || {
+        message(
+            "The repository changed during the check. Try Refresh again.",
+            false,
+        )
+    };
+    if checkout_changed() {
+        return Ok(changed());
+    }
     // Where the pull would work, asked of Git started exactly as the pull
     // starts (same namespace, binds, directory and environment): only the
     // pinned worktree and Git directory, which the checks below inspect,
@@ -563,13 +579,8 @@ pub fn repository_action(
     };
     // Refuse when the path no longer holds the pinned checkout (a stat, no
     // Git): the user approved the repository they saw there.
-    if let Some(pin) = &pinned
-        && pin::repository_identity(&repo.path) != pin.identity
-    {
-        return Ok(message(
-            "The repository changed during the check. Try Refresh again.",
-            false,
-        ));
+    if checkout_changed() {
+        return Ok(changed());
     }
     // An explicit push/pull, and a Pull all step in a trusted repository, runs
     // with the repository's own config, as in a terminal.

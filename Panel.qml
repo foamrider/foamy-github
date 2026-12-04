@@ -399,15 +399,24 @@ Panel {
       trustSaveFailed(prefs.error)
   }
   function trustSaveFailed(error) {
-    // A later save of the list failed after the prompt's own one: the
-    // settings still hold the prompt's trust, so it is saved.
+    if (trustSaveLeft())
+      return
     var save = trustSave
     var effective = Model.trustedRepositories(prefs.effectiveSettings)
-    if (save !== null && save.entries.every(function (entry) {
+    // A failed Settings edit can keep an approval the prompt already saved.
+    if (save.entries.every(function (entry) {
       return Model.isTrusted(effective, entry)
     })) {
       trustSaved(prefs.effectiveSettings.trustedRepositories)
       return
+    }
+    // Only the prompt can retry one of its approvals that was never saved.
+    var failed = prefs.lastFailed
+    if (failed && failed.key === "trustedRepositories" && save.entries.some(function (entry) {
+      return Model.isTrusted(failed.value, entry) && !Model.isTrusted(effective, entry)
+    })) {
+      prefs.lastFailed = null
+      prefs.error = ""
     }
     trustSave = null
     // While it saved, the prompt stayed open through changes: offer the
@@ -556,11 +565,18 @@ Panel {
     target: prefs
     // Only the last save of the list left decides (see trustSaveLeft).
     function onSaved(key, value) {
-      if (key === "trustedRepositories" && root.trustSave !== null && !root.trustSaveLeft())
+      if (key !== "trustedRepositories")
+        return
+      // A successful newer list supersedes a failed one, even after the prompt closes.
+      if (prefs.lastFailed && prefs.lastFailed.key === key) {
+        prefs.lastFailed = null
+        prefs.error = ""
+      }
+      if (root.trustSave !== null && !root.trustSaveLeft())
         root.trustSaved(value)
     }
     function onFailed(key, value, error) {
-      if (key === "trustedRepositories" && root.trustSave !== null && !root.trustSaveLeft())
+      if (key === "trustedRepositories" && root.trustSave !== null)
         root.trustSaveFailed(error)
     }
   }

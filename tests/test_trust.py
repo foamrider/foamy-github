@@ -2257,6 +2257,45 @@ os.execv({real_bwrap!r}, [{real_bwrap!r}, *sys.argv[1:]])""",
         self.assertFalse((elsewhere / "new.txt").exists(), "the other tree was pulled into")
 
     @needs_bwrap
+    def test_folder_probe_and_pull_share_the_writable_namespace(self):
+        sentinel = self.root / "namespace-check"
+        sentinel.write_text("")
+        self.fake(
+            "git",
+            f"""import os, sys
+args = sys.argv[1:]
+label = "probe" if "--show-toplevel" in args else "pull" if "pull" in args else "read"
+try:
+    with open({str(sentinel)!r}, "a") as handle:
+        handle.write(label + "\\n")
+except OSError:
+    pass
+os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        self.assertPulledOne(self.path)
+        self.assertEqual(sentinel.read_text().splitlines(), ["probe", "pull"])
+
+    @needs_bwrap
+    def test_a_checkout_moved_before_the_folder_probe_stays_absent(self):
+        trust = self.trust(self.path)
+        moved = self.root / "moved"
+        bwrap = shutil.which("bwrap", path=SYSTEM_PATH)
+        self.fake(
+            "bwrap",
+            f"""import os, sys
+args = sys.argv[1:]
+if "--dev-bind" in args and args[-1] == "true":
+    os.rename({str(self.path)!r}, {str(moved)!r})
+os.execv({bwrap!r}, [{bwrap!r}, *args])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        code, result = self.pull_all(trust)
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(code, 1, result)
+        self.assertFalse(self.path.exists(), "the folder check recreated the old checkout path")
+
+    @needs_bwrap
     def test_a_core_worktree_git_ignores_doesnt_refuse(self):
         # Git honours core.worktree only from the repository's own config:
         # one in the user's global config changes nothing, so it can't
@@ -2294,6 +2333,11 @@ os.execv({real_bwrap!r}, [{real_bwrap!r}, *sys.argv[1:]])""",
             cwd=self.root,
         )
         self.git("reset", "-q", "--hard", "HEAD~1", cwd=separate)
+        self.assertPulledOne(separate)
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=separate)
+        link = self.root / "linked-parent"
+        link.symlink_to(self.root, target_is_directory=True)
+        (separate / ".git").write_text(f"gitdir: {link}/separate.git\n")
         self.assertPulledOne(separate)
 
     def submodule_behind(self):

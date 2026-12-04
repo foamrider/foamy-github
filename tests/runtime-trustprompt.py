@@ -218,6 +218,16 @@ ShellRoot {
       check(panel.trustPrompt === null, "the prompt stays closed when the popup opens again")
       ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
       check(prompted() === '["beta","delta","eta","gamma"]', "P asks once more: " + prompted())
+      service.refresh()
+      named(view(), "githubTrustPromptSkip").clicked()
+      reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 1 }] })
+    } },
+    { ready: function() { return settled() && Plugin.Service.operationError !== "" }, run: function(service) {
+      check(idle() && service.operationError === shell.changedText, "Skip saved no trust: " + service.operationError)
+      reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
+    } },
+    { ready: function() { return settled() && Plugin.Service.pullableRepos.length === 5 }, run: function(service) {
+      ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
       // (c) Skip while a status refresh runs: Pull all starts after it.
       service.refresh()
       check(service.busy, "a status refresh runs")
@@ -440,23 +450,75 @@ ShellRoot {
       check(prompted() === '["beta"]', "the next Pull all asks again: " + prompted())
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
     } },
+    // Settings revokes beta while its prompt save is in flight. If that
+    // save fails, the queued revocation succeeds without a write.
+    { ready: function() { return settled() && !panel.prefs.busy && labels(Plugin.Service.untrustedPullable) === '["beta"]' }, run: function(service) {
+      ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
+      named(view(), "githubTrustPromptTrust").clicked()
+      panel.openSettings()
+    } },
+    { ready: function() { return panel.editingSettings && trustToggles().some(function(t) { return t.label === "beta" && t.checked }) }, run: function(service) {
+      trustToggles().find(function(t) { return t.label === "beta" }).clicked()
+      check(panel.prefs.saving && panel.prefs.waiting.length === 1, "the removal is queued behind the prompt save")
+      gate.start("fail")
+    } },
+    { ready: function() { return gate.done && !panel.prefs.busy && panel.trustSave === null }, run: function(service) {
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "Retry cannot restore beta after Settings removed it")
+      check(labels(service.untrustedPullable) === '["beta"]' && idle(), "beta stays untrusted after removal")
+      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+    } },
+    // A successful final removal supersedes an earlier save that kept beta.
+    { ready: function() { return !panel.editingSettings && settled() && !panel.prefs.busy && Object.keys(panel.prefs.pending).length === 0 && labels(Plugin.Service.untrustedPullable) === '["beta"]' }, run: function(service) {
+      panel.requestPullAll()
+      panel.acceptTrustPrompt()
+      panel.openSettings()
+      panel.setTrusted(approval("zeta"), false)
+      check(panel.prefs.saving && panel.prefs.waiting.length === 1, "zeta's removal waits for the prompt save")
+      gate.start("ok")
+    } },
+    { ready: function() { return gate.done && panel.prefs.saving && panel.prefs.waiting.length === 0 }, run: function(service) {
+      panel.setTrusted(approval("beta"), false)
+      check(panel.prefs.waiting.length === 1, "beta's removal waits for zeta's save")
+      gate.start("fail")
+    } },
+    { ready: function() { return gate.done && panel.prefs.saving && panel.prefs.waiting.length === 0 }, run: function(service) { gate.start("ok") } },
+    { ready: function() { return gate.done && !panel.prefs.busy && panel.trustSave === null }, run: function(service) {
+      check(!panel.prefs.canRetry, "Settings cannot retry a superseded save that would restore beta")
+      reflect({ trustedRepositories: shell.settingsTrust })
+      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+    } },
+    { ready: function() { return !panel.editingSettings && Object.keys(panel.prefs.pending).length === 0 }, run: function(service) {
+      reflect({ trustedRepositories: shell.savedTrust })
+    } },
     // (m) The prompt's own save succeeds, a later save of the list fails:
     // the trust is saved and in effect, so Pull all pulls beta.
     { ready: function() { return settled() && !panel.prefs.busy && Object.keys(panel.prefs.pending).length === 0 && labels(Plugin.Service.untrustedPullable) === '["beta"]' }, run: function(service) {
       ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
       named(view(), "githubTrustPromptTrust").clicked()
-      panel.prefs.save("trustedRepositories", shell.settingsTrust)
+      panel.prefs.save("trustedRepositories", shell.settingsTrust.concat([approval("beta")]))
       check(panel.trustPromptSaving && panel.prefs.saving && panel.prefs.waiting.length === 1, "a later save of the list waits behind the prompt's")
       gate.start("ok")
     } },
     { ready: function() { return gate.done && panel.prefs.saving && panel.prefs.waiting.length === 0 }, run: function(service) { gate.start("fail") } },
     { ready: function() { return gate.done && !panel.prefs.busy }, run: function(service) {
+      check(panel.prefs.canRetry && panel.prefs.error !== "", "Settings can retry its failed removal of zeta while keeping the saved approval for beta")
       check(panel.trustPrompt !== null && panel.trustPromptSaving && panel.trustPromptError === "",
         "the later failure doesn't hide the saved trust: " + panel.trustPromptError)
       reflect({ trustedRepositories: shell.savedTrust.concat([approval("beta")]) })
     } },
     { ready: function() { return panel.trustPrompt === null && idle() && !Plugin.Service.busy }, run: function(service) {
       check(service.actionStatus === "Pulled 1 repository", "the saved trust pulled beta: " + service.actionStatus + " / " + service.operationError)
+      // Retry the failed Settings edit after the prompt has finished. A
+      // successful removal queued behind it must retire the older Retry.
+      check(panel.trustSave === null && panel.prefs.retry(), "Settings can retry zeta's removal after the prompt closes")
+      panel.setTrusted(approval("beta"), false)
+      check(panel.prefs.saving && panel.prefs.waiting.length === 1, "beta's removal waits for the Settings retry")
+      gate.start("fail")
+    } },
+    { ready: function() { return gate.done && panel.prefs.saving && panel.prefs.waiting.length === 0 }, run: function(service) { gate.start("ok") } },
+    { ready: function() { return gate.done && !panel.prefs.busy }, run: function(service) {
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "a successful Settings removal retires the older Retry after the prompt closes")
+      reflect({ trustedRepositories: shell.settingsTrust })
       change.start(shell.resetScript, ["@ROOT@/beta"])
     } },
     { ready: function() { return change.done }, run: function(service) {
@@ -477,6 +539,7 @@ ShellRoot {
     { ready: function() { return gate.done && !panel.prefs.busy }, run: function(service) {
       check(panel.trustPrompt === null && service.operationError === shell.changedText && panel.trustSave === null,
         "after other folders the failed save closes the prompt: " + prompted() + " / " + service.operationError)
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "Settings cannot retry old trust after a folder change")
       service.operationErrors = []
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
     } },
@@ -494,6 +557,26 @@ ShellRoot {
     { ready: function() { return gate.done && !panel.prefs.busy }, run: function(service) {
       check(panel.trustPrompt === null && service.operationError === shell.changedText && panel.trustSave === null,
         "after other repositories the failed save closes the prompt: " + prompted() + " / " + service.operationError)
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "Settings cannot retry old trust after a repository change")
+      // The paths and identities still match both pull targets. A different
+      // checkout's saved identity for zeta makes it newly untrusted.
+      service.operationErrors = []
+      ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
+      check(prompted() === '["beta"]', "beta alone needs approval")
+      named(view(), "githubTrustPromptTrust").clicked()
+      reflect({ trustedRepositories: shell.savedTrust.map(function(entry) {
+        return entry.path === "@ROOT@/zeta" ? {path: entry.path, identity: "3:3:3|4:4:4"} : entry
+      }) })
+    } },
+    { ready: function() { return settled() && labels(Plugin.Service.untrustedPullable) === '["beta","zeta"]' }, run: function(service) {
+      check(labels(service.pullableRepos) === '["beta","zeta"]' && panel.trustPromptSaving, "the same pull targets still await the save")
+      gate.start("fail")
+    } },
+    { ready: function() { return gate.done && !panel.prefs.busy }, run: function(service) {
+      check(panel.trustPrompt === null && service.operationError === shell.changedText,
+        "changed approval identities close the failed prompt: " + prompted() + " / " + service.operationError)
+      check(!panel.prefs.canRetry, "Settings cannot retry trust after the approval identities change")
+      reflect({ trustedRepositories: shell.savedTrust })
       service.operationErrors = []
       change.start('git -C "$1" reset -q --hard origin/main', ["@ROOT@/zeta"])
     } },
@@ -550,6 +633,7 @@ ShellRoot {
     } },
     { ready: function() { return gate.done && !panel.prefs.saving }, run: function(service) {
       check(service.operationError === "Couldn't save the setting.", "the failed save shows on the warning line: " + service.operationError)
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "Settings cannot retry old trust after Esc during the save")
       panel.close()
       panel.open()
     } },
@@ -567,6 +651,7 @@ ShellRoot {
         "the prompt shows the failed save: " + panel.trustPromptError)
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
       check(panel.trustPrompt === null, "Esc closes it")
+      check(!panel.prefs.canRetry && panel.prefs.error === "", "Settings cannot retry old trust after Esc after the failure")
       change.start(shell.resetScript + ' && git -C "$2" reset -q --hard HEAD~2', ["@ROOT@/alpha", "@ROOT@/delta"])
     } },
     // (n) Repositories that can't be trusted (a status without their

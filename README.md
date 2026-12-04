@@ -38,8 +38,9 @@ omarchy plugin add https://github.com/foamrider/foamy-github.git --enable
    the repositories that can't be trusted (no identity, see below); Pull all leaves
    them out either way; when no prompt opens, the warning line counts them. The answer
    applies to the repositories the prompt was opened for: if they or the repository
-   folders change before Pull all starts, it doesn't start (other folders close an open
-   prompt at once) and the warning line says so. After **Trust and pull**, Pull all starts once
+   folders change before Pull all starts, the warning line explains why the pull did not start.
+   Changing folders closes an open prompt as soon as its pending save ends, or immediately
+   when there is no pending save. After **Trust and pull**, Pull all starts once
    its own save succeeded, the panel's settings hold the new trust, and a status check
    with it has run; when the settings don't show the new trust within 10 seconds, Pull
    all doesn't start ("Trust saved; Pull all didn't start") and you can run it again.
