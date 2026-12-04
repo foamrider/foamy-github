@@ -41,8 +41,8 @@ omarchy plugin add https://github.com/foamrider/foamy-github.git --enable
    folders change before Pull all starts, the warning line explains why the pull did not start.
    Changing folders closes an open prompt as soon as its pending save ends, or immediately
    when there is no pending save. After **Trust and pull**, Pull all starts once
-   its own save succeeded, the panel's settings hold the new trust, and a status check
-   with it has run; when the settings don't show the new trust within 10 seconds, Pull
+   its own save succeeded, the local store confirms the new trust, and a status check
+   with it has run; when the approval doesn't take effect within 10 seconds, Pull
    all doesn't start ("Trust saved; Pull all didn't start") and you can run it again.
    After **Skip**, it starts once a running check ends. Each
    repository is asked about once; its tooltip counts those not trusted yet. The
@@ -310,11 +310,17 @@ seen.
   the others it only removes trust (the next Pull all asks again). The
   section is hidden when there is nothing to list.
 
-If `repositoryFolders` or `trustedRepositories` in `shell.json` was edited
-into a shape the widget can't read, that list counts as empty (no folders
-are checked, no repository is trusted). Settings names the list, and its
-editor stays locked, because saving from the panel would replace every entry
-you had. Fix the list in `shell.json` and the editor unlocks.
+Keep `repositoryFolders` in `shell.json` to share folder choices across machines.
+If its format is invalid, Settings shows an error and locks the folder editor
+until you correct the list.
+
+Approvals belong to the current account on this machine. The helper writes
+`$XDG_STATE_HOME/foamy-github/trusted-repositories.json`, usually
+`~/.local/state/foamy-github/trusted-repositories.json`. Only the account
+owner can read or write the file. If it is damaged or missing after migration,
+the plugin grants no trust and Settings shows an error. Restore the private
+file from a local backup, or set its contents to `[]` with mode `0600` to
+start with no approvals. Select Retry in Settings after the repair.
 
 Taking trust away applies at once: a status check or fetch that is still
 running with that repository trusted is stopped (its Git processes too) and
@@ -323,7 +329,7 @@ check or fetch.
 
 Trust is stored as the repository's real path (symlinks resolved) plus the
 identity of its Git directory: device, inode and birth time
-(`trustedRepositories`). A moved or renamed repository is untrusted again, and
+in the local file. A moved or renamed repository is untrusted again, and
 so is a different repository that later appears at the same path (deleted and
 re-cloned, or swapped in). It shows the LFS button again. On a filesystem
 without a birth time (`statx` reports none), device and inode alone could be
@@ -334,15 +340,21 @@ pins it again and saves trust only if the identity still matches; otherwise
 it says "Repository changed; refresh and try again" and saves nothing.
 Repositories that don't use LFS show none of the row's LFS controls.
 
-**From the earlier global switch:** if you had turned on **Trust repository
-config** (an earlier build of 1.1) for all repositories, the panel migrates it
-once. After
-the first complete scan, the LFS repositories found then become trusted and
-the global switch is cleared. The switch was never an approval for Pull all:
-before the migration, Pull all asks about every repository without a saved
-approval. The repositories the migration converts count as approved, since
-the switch was your approval of their configuration: Pull all pulls them
-without asking.
+On first use, the plugin imports saved `trustedRepositories` entries from
+`shell.json` only when the canonical path and filesystem identity both match
+a checkout on this machine. It expands an explicit `~/` against the current
+home. A bare relative path is invalid. Missing or replaced checkouts and
+old entries without a complete identity need fresh approval in Settings.
+An entry below an inaccessible directory, such as another user's private
+home, is skipped. If inspecting your checkout fails after the helper finds
+it, repair the folder access and choose Retry. The old global switch grants no
+approvals. Each account migrates independently, so keep the shared list until
+all accounts have migrated. A saved local list, including an empty one,
+takes precedence. Later changes to the shared list cannot restore a revoked
+approval. If Settings reports a damaged migration marker, restore
+`trust-migration-v1` from a local backup in the same directory. Keep
+`trusted-repositories.json` in place so existing approvals and revocations
+survive the repair.
 
 ## Limits
 
@@ -423,6 +435,8 @@ Removal stops repository monitoring and scheduled fetches (the helpers stop
 their Git processes when the shell stops them). Your repositories,
 Git configuration, authentication, and cached status remain on disk.
 
+Local approvals and the migration marker stay in
+`$XDG_STATE_HOME/foamy-github` (usually `~/.local/state/foamy-github`).
 Omarchy manages the plugin entry in `shell.json`. Packages and data outside
 the plugin directory are retained unless you remove them separately.
 
@@ -482,10 +496,10 @@ bash tests/kit-check.sh
 python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language switching (the kit's catalog check)
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
 python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
-python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow and a failed save, saves queued behind other saves of the list, the legacy switch and its migration, and removing trust in Settings
+python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow or failed local save, migration and revocation across a restart
 python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
 python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
-python3 tests/runtime-stored.py                    # an invalid folder or trust list in shell.json is named and kept
+python3 tests/runtime-stored.py                    # invalid shared folder settings and corrupt local approvals are reported and preserved
 ~/GitHub/Personal/foamy-kit/preview/render.py .
 ```
 

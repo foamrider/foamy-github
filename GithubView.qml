@@ -97,7 +97,7 @@ PanelKeyCatcher {
   readonly property int pullAllStop: showPullAll ? stops.count : -1
   readonly property int settingsStop: stops.count + (showPullAll ? 1 : 0)
   readonly property int refreshStop: settingsStop + 1
-  readonly property var trustedList: Model.trustedRepositories(settings)
+  property var trustedList: []
   readonly property var trustRepositories: Model.trustListRepos(allRepositories, trustedList)
   readonly property string healthText: {
     if (!service)

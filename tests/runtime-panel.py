@@ -9,7 +9,7 @@ instances; the popup body builds on open with the GithubView; the keys move
 the cursor from Settings to the footer's Refresh (no Pull all with nothing
 to pull) and open Settings; each paste failure the kit lists in
 kit/i18n-texts.json reaches the Panel in the panel's language (Norwegian,
-switched live); a folder edit and a trust edit reach the Panel and the bar;
+switched live); a folder edit reaches the bar and trust edits reach local state;
 the popup closed on Settings and opened again closes on Esc (a real key
 press); the folder chooser (the helper's pick-folder on the run's private
 bus, where no portal runs) releases the popup and comes back to Settings
@@ -21,6 +21,8 @@ FOAMY_HOST_45."""
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,7 +44,16 @@ import "plugin" as Plugin
 ShellRoot {
   id: shell
   property var panels: []
+  property int barSavesBeforeTrust: 0
   property string folderBefore: ""
+  readonly property var service: Plugin.Service
+  readonly property var migrated: @MIGRATED@
+  readonly property var grant: @GRANT@
+  function matches(entries, expected) {
+    return entries.length === expected.length && expected.every(function(e) {
+      return entries.some(function(actual) { return actual.path === e.path && actual.identity === e.identity })
+    })
+  }
   property int checks: 0
   function check(ok, what) { checks++; if (!ok) console.log("FOAMY FAIL " + what) }
   function collect(item, test, out) {
@@ -84,7 +95,10 @@ ShellRoot {
       panels.push(component.createObject(host, { bar: bar, x: 1500, y: 0, width: 40, height: 34,
         settings: { repositoryFolders: [], inotifyEnabled: @INOTIFY@, refreshIntervalSec: 30, fetchIntervalSec: 900,
                     trustRepositoryConfig: true,
-                    trustedRepositories: [{ path: "/r/a", identity: "1:1:1|2:2:2" }, { path: "/r/b", identity: "3:3:3|4:4:4" }] } }))
+                    trustedRepositories: i === 0
+                      ? [{path: "~/a", identity: migrated[0].identity}, migrated[1], {path: "~/" + migrated[1].path.split("/").pop(), identity: migrated[1].identity},
+                         {path: migrated[0].path, identity: grant.identity}, {path: grant.path, identity: "9:9:9|9:9:9"}]
+                      : [grant] } }))
     }
     step.next()
   }
@@ -94,19 +108,15 @@ ShellRoot {
   FoamyWait { id: wait }
   readonly property var ready: [
     function() { return Kit.FoamyShared.memberCount("github") === 3 && Plugin.Service.active
-      && Plugin.Service.settings.fetchIntervalSec === 900 },
-    // The first complete scan arrived and the legacy trust was migrated.
-    function() {
-      var saves = panels[0].bar.saved
-      return panels[1].popup.bodyItem !== null && Plugin.Service.lastChecked > 0 && !Plugin.Service.busy
-        && saves.length > 0 && saves[saves.length - 1].settings.trustRepositoryConfig === false
-    },
+      && Plugin.Service.settings.fetchIntervalSec === 900 && service.localTrust.ready },
+    function() { return panels[1].popup.bodyItem !== null && service.lastChecked > 0 && !service.busy },
     function() { return panels[1].editingSettings && !panels[1].prefs.busy },
     function() { return Kit.FoamyI18n.language === "no" },
     function() { return Kit.FoamyI18n.language === "en" },
+    function() { return !service.localTrust.busy && service.trustedRepositories.length === 0 },
     // Both identity checks ended; the destroyed leader left.
     function() {
-      return JSON.stringify(panels[1].bar.saved).indexOf("@IDENT@") >= 0
+      return matches(service.trustedRepositories, [grant]) && !service.localTrust.busy
         && panels[2].settingsError !== "" && Kit.FoamyShared.memberCount("github") === 2
     },
     // Settings shows again, and its page has the keys (the view focuses Back).
@@ -118,6 +128,7 @@ ShellRoot {
     function() { return panels[1].popup.open && shell.keysIn(panels[1], panels[1].popup.bodyItem) },
     // Back from the folder chooser, with its answer.
     function() { return panels[1].opened && !panels[1].returningFromBrowser && panels[1].settingsError !== "" },
+    function() { return service.repos.length === 1 && service.repos[0].path === migrated[0].path },
     function() { return !Plugin.Service.active }
   ]
   QtObject {
@@ -133,12 +144,13 @@ ShellRoot {
         // value out of range or of the wrong type is the default (no clamp),
         // and 0 keeps timed refresh off.
         var fed = JSON.parse(JSON.stringify(Plugin.Service.settings))
-        check(Plugin.Service.refreshIntervalSec === 30 && Plugin.Service.legacyTrustAll
-          && Plugin.Service.trustedRepositories.length === 2, "service reads the fed settings")
+        check(Plugin.Service.refreshIntervalSec === 30 && matches(service.trustedRepositories, migrated),
+          "only matching identities from the leader migrate: " + JSON.stringify(service.trustedRepositories))
         Plugin.Service.settings = { inotifyEnabled: @INOTIFY@, refreshIntervalSec: 5000, fetchIntervalSec: 60,
           repositoryFolders: [{ path: "relative", depth: 2 }], trustRepositoryConfig: true, trustedRepositories: "x" }
         check(Plugin.Service.refreshIntervalSec === 30 && Plugin.Service.fetchIntervalSec === 900, "out-of-range intervals read as the default")
-        check(Plugin.Service.folderArguments === "[]" && Plugin.Service.trustedRepositories.length === 0, "invalid lists read as the default")
+        check(Plugin.Service.folderArguments === "[]" && matches(service.trustedRepositories, migrated),
+          "invalid folders read as empty and shared trust edits leave local approvals alone")
         Plugin.Service.settings = Object.assign({}, fed, { refreshIntervalSec: 5 })
         check(Plugin.Service.refreshIntervalSec === 5, "an in-range interval runs as saved")
         Plugin.Service.settings = Object.assign({}, fed, { refreshIntervalSec: 0 })
@@ -169,11 +181,6 @@ ShellRoot {
         view.activateRequested()
         check(view.statusTitle === "Waiting for network…" && !Plugin.Service.syncing,
           "Enter on Refresh waits for the network: " + view.statusTitle)
-        // Legacy global trust migrates once after the first complete scan, in
-        // both live-monitoring and timed-polling mode.
-        var leaderSaves = panels[0].bar.saved
-        check(leaderSaves.length > 0 && leaderSaves[leaderSaves.length - 1].settings.trustRepositoryConfig === false,
-              "legacy trust migrated (" + (Plugin.Service.inotifyEnabled ? "live monitoring" : "polling") + ")")
         // Up and Enter on Settings open it (step 2 waits for that).
         view.moveRequested(0, -1)
         check(band.settingsHasCursor, "Up: back on Settings")
@@ -214,45 +221,35 @@ ShellRoot {
         var folders = bar1.saved[bar1.saved.length - 1].settings.repositoryFolders
         check(bar1.saved.length === savedBefore + 1 && Array.isArray(folders) && JSON.stringify(folders) === JSON.stringify([{ path: "~/GitHub", depth: 2 }]),
           "an edited folder is saved as an array: " + panels[1].settingsError + " " + JSON.stringify(folders))
-        // The helpers get the folders and exactly one form of trust.
-        var args = Plugin.Service.helperArguments()
-        var listAt = args.indexOf("--trusted-json"), legacyAt = args.indexOf("--trust-repository-config")
-        check(args[0] === "--folders-json" && args[1] === Plugin.Service.folderArguments && (listAt >= 0) !== (legacyAt >= 0)
-          && (Plugin.Service.legacyTrustAll ? legacyAt === args.length - 1
-              : JSON.stringify(JSON.parse(args[listAt + 1])) === JSON.stringify(Plugin.Service.trustedRepositories)),
-          "helpers get the folders and the trust: " + JSON.stringify(args))
-        // Trust edits queued behind an in-flight save compose (Codex: the
-        // second edit used to undo the first): untrust A, then B.
-        var prefs1 = panels[1].prefs
-        prefs1.inFlight = true
-        panels[1].setTrusted({ path: "/r/a", identity: "1:1:1|2:2:2" }, false)
-        panels[1].setTrusted({ path: "/r/b", identity: "3:3:3|4:4:4" }, false)
-        var queued = prefs1.waiting.filter(function(item) { return item.key === "trustedRepositories" })
-        check(queued.length === 1 && queued[0].value.length === 0, "queued trust edits compose")
-        prefs1.waiting = []
-        prefs1.inFlight = false
-        // Trusting re-verifies the identity from a fresh pin before saving:
-        // the real repository's identity is saved, a stale one refused.
-        panels[1].setTrusted({ path: "@REPO@", identity: "@IDENT@" }, true)
-        panels[2].setTrusted({ path: "@REPO@", identity: "9:9:9|9:9:9" }, true)
+        var args = service.helperArguments()
+        check(args[0] === "--folders-json" && args[1] === service.folderArguments && args.indexOf("--local-trust") >= 0
+          && args.indexOf("--trust-repository-config") < 0 && args.indexOf("--trusted-json") < 0
+          && matches(service.trustedRepositories, migrated),
+          "the helper gets folders and only local approvals: " + JSON.stringify(args))
+        // The second revocation arrives before the first local write completes.
+        shell.barSavesBeforeTrust = panels[1].bar.saved.length
+        panels[1].setTrusted(migrated[0], false)
+        panels[1].setTrusted(migrated[1], false)
+      } else if (n === 5) {
+        check(matches(service.trustedRepositories, []), "both queued revocations took effect")
+        panels[1].setTrusted(grant, true)
+        panels[2].setTrusted({ path: grant.path, identity: "9:9:9|9:9:9" }, true)
         panels[1].close()
         panels[0].destroy()
-      } else if (n === 5) {
-        var saved1 = panels[1].bar.saved
-        check(saved1.length > 0 && JSON.stringify(saved1[saved1.length - 1].settings.trustedRepositories).indexOf("@IDENT@") >= 0,
-              "trust saved after re-verifying the identity")
+      } else if (n === 6) {
+        check(matches(service.trustedRepositories, [grant]), "only the freshly verified identity is approved")
+        check(panels[1].bar.saved.length === shell.barSavesBeforeTrust && panels[2].bar.saved.length === 0,
+          "trust edits stay out of shared settings")
         check(panels[2].settingsError === "Repository changed; refresh and try again.", "a changed repository is refused")
-        check(!panels[2].bar.saved.some(function(entry) { return JSON.stringify(entry.settings.trustedRepositories || []).indexOf("9:9:9") >= 0 }),
-              "nothing saved for a changed repository")
         check(!panels[1].opened && !panels[1].editingSettings, "settings reset when the popup closes")
         panels[1].openSettings()
         check(panels[1].opened && panels[1].editingSettings, "openSettings() on a closed popup lands on Settings")
-      } else if (n === 6) {
-        // The popup closes on Settings and opens again (step 7: Esc closes it).
+      } else if (n === 7) {
+        // The popup closes on Settings and opens again (step 8: Esc closes it).
         panels[1].close()
         check(!panels[1].editingSettings, "closing the popup leaves Settings")
         panels[1].open()
-      } else if (n === 7) {
+      } else if (n === 8) {
         ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
         check(!panels[1].opened, "Esc closes the popup that was closed on Settings")
         panels[1].openSettings()
@@ -262,7 +259,7 @@ ShellRoot {
         shell.folderBefore = collect(view3, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0].text
         view3.browseRequested(0)
         check(!panels[1].opened, "the popup is released for the folder chooser")
-      } else if (n === 8) {
+      } else if (n === 9) {
         check(panels[1].editingSettings, "the folder chooser round trip keeps Settings")
         check(panels[1].settingsError === "@PICK_ERROR@", "the chooser's error is shown: " + panels[1].settingsError)
         var row = collect(panels[1].popup.bodyItem, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0]
@@ -271,6 +268,16 @@ ShellRoot {
 
         check(Kit.FoamyShared.memberCount("github") === 2, "leader left")
         check(Plugin.Service.active, "service still active after re-election")
+        // These valid UTF-8 folder names fit in one Linux argument. Escaping
+        // every character would prevent the status and watch helpers from starting.
+        var foldersToScan = []
+        var component = "ø".repeat(99) + "🌱/"
+        for (var i = 0; i < 31; i++)
+          foldersToScan.push({path: "~/" + component.repeat(8) + i, depth: 0})
+        foldersToScan.push({path: shell.migrated[0].path, depth: 0})
+        panels[1].settings = Object.assign({}, panels[1].settings, {repositoryFolders: foldersToScan})
+      } else if (n === 10) {
+        check(service.repos.length === 1 && service.repos[0].trusted === false, "the helper scanned the final folder with its approval still revoked")
         panels[1].destroy(); panels[2].destroy()
       } else {
         check(!Plugin.Service.active, "service stops with the last bar")
@@ -287,21 +294,24 @@ ShellRoot {
 """
 
 status = 0
-import subprocess
-import tempfile
 
 sys.path.insert(0, str(PLUGIN / "tests"))
 from blackbox import command  # noqa: E402  (FOAMY_HELPER, as in the unit tests)
 
-TRUST_REPO = tempfile.mkdtemp(prefix="foamy-github-runtime-repo-")
-import atexit, shutil  # noqa: E401
 
-atexit.register(shutil.rmtree, TRUST_REPO, True)
-subprocess.run(["git", "init", "-q", TRUST_REPO], check=True)
-TRUST_IDENTITY = subprocess.run(
-    command("identity", TRUST_REPO), capture_output=True, text=True, check=True
-).stdout.strip()
-SHELL = SHELL.replace("@REPO@", TRUST_REPO).replace("@IDENT@", TRUST_IDENTITY)
+def local_entries(run):
+    entries = []
+    for name in ("a", "b-ø🌱" + os.fsdecode(b"-\xff"), "c-blåbær" + os.fsdecode(b"-\xfe")):
+        repo = Path(run.env["HOME"]) / name
+        subprocess.run(["git", "init", "-q", str(repo)], env=run.env, check=True)
+        identity = subprocess.run(
+            command("identity", str(repo)), env=run.env, capture_output=True, text=True, check=True
+        )
+        if not identity.stdout.strip():
+            sys.exit(f"runtime-panel: no identity for {repo} (bubblewrap is needed)")
+        entries.append({"path": str(repo), "identity": identity.stdout.strip()})
+    return entries
+
 
 # The texts the kit's SafeTextField sets as pasteError: FoamyClipboard's
 # paste failures in the kit's list of the texts it hands the plugin to
@@ -318,12 +328,6 @@ PASTE_ERRORS = {
 if not PASTE_ERRORS:
     sys.exit("runtime-panel: kit/i18n-texts.json lists no FoamyClipboard text")
 SHELL = SHELL.replace("@PASTE_ERRORS@", json.dumps(PASTE_ERRORS))
-
-# Without bubblewrap the identity is empty, and every trust check would
-# match "" and pass with nothing trusted.
-if not TRUST_IDENTITY:
-    print("runtime-panel: helper identity is empty (bubblewrap missing?); the trust checks cannot run")
-    sys.exit(1)
 
 # The helper's pick-folder runs for real against the run's private session
 # bus, which has no portal; without dbus-daemon the harness leaves a dead
@@ -354,6 +358,11 @@ def private_bus(run):
 for host in harness.available_hosts(what="runtime-panel"):
     for mode in ("true", "false"):  # inotifyEnabled: live monitoring, then timed polling
         run = harness.Run(host, SHELL.replace("@INOTIFY@", mode), plugin=PLUGIN, prefix=f"foamy-github-runtime-{host}-")
+        entries = local_entries(run)
+        shell = run.root / "shell.qml"
+        shell.write_text(
+            shell.read_text().replace("@MIGRATED@", json.dumps(entries[:2])).replace("@GRANT@", json.dumps(entries[2]))
+        )
         # The folder chooser must never reach the desktop's bus: the address
         # and the runtime directory are the run's own, before and after its
         # bus starts.
@@ -373,6 +382,10 @@ for host in harness.available_hosts(what="runtime-panel"):
         finally:
             run.stop()
         run.ok = "FOAMY DONE" in run.log and not run.failures()
+        state_file = Path(run.env["XDG_STATE_HOME"]) / "foamy-github/trusted-repositories.json"
+        if not state_file.is_file() or json.loads(state_file.read_text()) != [entries[2]]:
+            run.ok = False
+            print("the local trust file must contain only the verified grant")
         checks = [line for line in run.log.splitlines() if "FOAMY CHECKS" in line]
         # Any QML warning from the plugin's own files fails the run too.
         warnings = [

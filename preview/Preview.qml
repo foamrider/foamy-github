@@ -185,6 +185,7 @@ Item {
     open: true
     body: Component {
       Plugin.GithubView {
+        trustedList: preview.trusted
         service: mock
         settings: ({
             repositoryFolders: preview.previewState === "settings-first" ? [] : [
@@ -199,8 +200,7 @@ Item {
             ],
             inotifyEnabled: true,
             refreshIntervalSec: 30,
-            fetchIntervalSec: 900,
-            trustedRepositories: preview.trusted
+            fetchIntervalSec: 900
           })
         opened: true
         editingSettings: preview.previewState.indexOf("settings") === 0

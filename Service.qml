@@ -1,6 +1,7 @@
 pragma Singleton
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtCore
 import Quickshell
 import Quickshell.Io
 import Quickshell.Networking
@@ -17,7 +18,7 @@ import "kit/FoamyNative.js" as FoamyNative
 Item {
   id: root
 
-  property var settings: ({})
+  property var settings: null
   // The widget's schema; the panel saves through the same fields. Every
   // setting below is read through it: a missing or invalid value reads as its
   // default, as in Settings. (JSON copy: Omarchy can hand a list over as a QML
@@ -110,14 +111,17 @@ Item {
     return true
   }
   readonly property var repositoryFolders: preferences.repositoryFolders
-  readonly property string folderArguments: JSON.stringify(repositoryFolders)
+  readonly property string folderArguments: Model.argumentJson(repositoryFolders)
   onFolderArgumentsChanged: Qt.callLater(root.restartWatcher, true)
-  // Per-repository trust: absolute paths whose own Git config runs in
-  // automatic checks (the panel offers it for Git LFS repositories). The old
-  // global switch stays honoured until the panel migrates it once.
-  readonly property bool legacyTrustAll: preferences.trustRepositoryConfig
-  readonly property var trustedRepositories: Model.trustedRepositories(preferences)
-  readonly property string trustArguments: legacyTrustAll ? "*" : JSON.stringify(trustedRepositories)
+  readonly property alias localTrust: approvals
+  LocalTrust {
+    id: approvals
+    active: root.active && root.settings !== null
+    pluginDir: root.pluginDir
+    legacy: Model.migrationEntries(root.settings, FoamyNative.localPath(StandardPaths.writableLocation(StandardPaths.HomeLocation)))
+  }
+  readonly property var trustedRepositories: approvals.entries
+  readonly property string trustArguments: Model.helperJson(trustedRepositories)
   // A revocation (an entry removed) applies at once: a status check or fetch
   // still running with that entry is stopped, as the watcher's restart stops
   // its Git processes (the helper's SIGTERM ends every Git group). Its exit
@@ -135,13 +139,10 @@ Item {
   // The trust the running (or last) fetch was started with.
   property string fetchTrust: ""
   property bool fetchRestartRequested: false
-  function helperArguments() {
-    var args = ["--folders-json", folderArguments]
-    if (legacyTrustAll)
-      args.push("--trust-repository-config")
-    else
-      args.push("--trusted-json", JSON.stringify(trustedRepositories))
-    return args
+  function helperArguments(snapshot = root.trustArguments) {
+    var options = ["--folders-json", folderArguments]
+    // Use safe checks while the store is unavailable or has no approvals.
+    return options.concat(snapshot !== "[]" ? ["--local-trust", String(snapshot.length)] : ["--trusted-json", "[]"])
   }
   readonly property var repos: status.repos || []
   // Shown in the popup: local changes, ahead/behind, or a failed last fetch (its error is on the row).
@@ -173,6 +174,7 @@ Item {
       return
     }
     // The last bar instance went away (plugin disabled): stop every helper.
+    root.settings = null
     networkReadyTimer.stop()
     watchRefreshDeadline.stop()
     statusDeadline.stop()
@@ -235,11 +237,12 @@ Item {
       root.refresh()
       return
     }
+    const snapshot = root.trustArguments
     root.watchProcess = watchFactory.createObject(root, {
       runId: ++root.nextRunId,
       folders: root.folderArguments,
-      trust: root.trustArguments,
-      command: root.helperCommand(["watch"].concat(root.helperArguments()))
+      launchTrust: snapshot,
+      command: root.helperCommand(["watch"].concat(root.helperArguments(snapshot)))
     })
     var watcher = root.watchProcess
     root.watchStartedAt = Date.now()
@@ -254,7 +257,13 @@ Item {
   function refresh() {
     if (!root.active || root.helperUnavailable)
       return
-    if (root.inotifyEnabled && root.monitoring && watchProcess && watchProcess.running) {
+    if (watchProcess && watchProcess.running && watchProcess.acceptsOutput()) {
+      if (!root.monitoring) {
+        // Its first scan can predate this request. Wait until the watcher
+        // has read its trust snapshot before sending a rescan on the same pipe.
+        watchProcess.refreshAfterStart = true
+        return
+      }
       root.refreshing = true
       watchRefreshDeadline.restart()
       watchProcess.write("refresh\n")
@@ -273,7 +282,8 @@ Item {
     root.scannedFolders = root.folderArguments
     root.scannedTrust = root.trustArguments
     statusDeadline.restart()
-    statusProcess.command = helperCommand(["status"].concat(helperArguments()))
+    statusProcess.launchTrust = root.scannedTrust
+    statusProcess.command = helperCommand(["status"].concat(helperArguments(root.scannedTrust)))
     statusProcess.running = true
     if (!statusProcess.running && statusProcess.runId === id)
       root.finishStatus(id, -1, "", "Repository status failed")
@@ -331,7 +341,8 @@ Item {
     setActionStatus("Fetching repositories…")
     fetchTrust = trustArguments
     syncDeadline.restart()
-    syncProcess.command = helperCommand(["fetch"].concat(helperArguments()))
+    syncProcess.launchTrust = root.fetchTrust
+    syncProcess.command = helperCommand(["fetch"].concat(helperArguments(root.fetchTrust)))
     syncProcess.running = true
     if (!syncProcess.running && syncProcess.runId === id)
       finishSync(id, -1, "", "Repository synchronization failed")
@@ -352,8 +363,7 @@ Item {
   // identity; it leaves the others out and says so. The next pull starts as
   // the previous one exits, before its status refresh.
   readonly property var pullableRepos: Model.pullableRepos(repos)
-  // Those Pull all asks about first (the panel's prompt). The legacy switch
-  // isn't an approval: Pull all pulls only a saved path and identity.
+  // Pull all asks before pulling a checkout without a matching local approval.
   readonly property var untrustedPullable: Model.untrustedPullable(pullableRepos, trustedRepositories)
   // Those it can't ask about: without an identity (no bubblewrap, or no
   // birth time) a repository can't be trusted, so Pull all leaves it out.
@@ -443,12 +453,11 @@ Item {
     setActionStatus(mode === "push" ? "Pushing %1…" : "Pulling %1…", [String(repo.label || repo.name || "repository")])
     actionDeadline.interval = mode !== "push" ? root.pullTimeoutMs : Math.max(1, root.actionTimeoutMs)
     actionDeadline.restart()
-    // A Pull all step gets only its own approval, as saved now (even under
-    // the legacy switch, which the helper doesn't count as one): its path at
-    // the identity Pull all started with, so a checkout swapped in and
-    // approved meanwhile isn't pulled.
-    var trust = queued ? ["--folders-json", folderArguments, "--trusted-json", JSON.stringify(Model.stepApprovals(trustedRepositories, repo))] : helperArguments()
-    repositoryActionProcess.command = helperCommand([mode, String(repo.path)].concat(trust))
+    // Each step carries its original path and identity. A replacement
+    // approved during the run still needs a new Pull all.
+    const snapshot = queued ? Model.helperJson(Model.stepApprovals(trustedRepositories, repo)) : root.trustArguments
+    repositoryActionProcess.launchTrust = snapshot
+    repositoryActionProcess.command = helperCommand([mode].concat(Model.repositoryArgs(String(repo.path)), helperArguments(snapshot)))
     repositoryActionProcess.running = true
     if (!repositoryActionProcess.running && repositoryActionProcess.runId === id)
       finishRepositoryAction(id, -1, "", "Repository action failed")
@@ -543,6 +552,10 @@ Item {
   // job busy through its exit. A wedged helper gets one bounded grace period.
   component HelperProcess: Process {
     id: job
+    property string launchTrust: "[]"
+    stdinEnabled: true
+    onStarted: if (launchTrust !== "[]")
+      write(launchTrust)
     property int runId: 0
     property bool timedOut: false
     property Timer grace: Timer {
@@ -571,21 +584,20 @@ Item {
   component Watcher: HelperProcess {
     id: watcher
     property string folders
-    property string trust
     property bool retired: false
-    stdinEnabled: true
+    property bool refreshAfterStart: false
     function retire() {
       retired = true
       running = false
     }
     function acceptsOutput() {
-      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && trust === root.trustArguments
+      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && launchTrust === root.trustArguments
     }
     stdout: SplitParser {
       onRead: function (line) {
         if (!watcher.acceptsOutput())
           return
-        if (!root.applyStatus(line, watcher.trust)) {
+        if (!root.applyStatus(line, watcher.launchTrust)) {
           watcher.retire()
           return
         }
@@ -595,6 +607,11 @@ Item {
         watchRefreshDeadline.stop()
         root.monitoring = true
         root.watchFailed = false
+        if (watcher.refreshAfterStart) {
+          watcher.refreshAfterStart = false
+          root.refresh()
+          return
+        }
         root.refreshing = false
         root.retryScheduledFetch()
       }

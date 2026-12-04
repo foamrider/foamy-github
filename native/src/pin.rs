@@ -276,7 +276,7 @@ fn make_temp_dir(directory: &[u8], prefix: &str) -> Result<Vec<u8>> {
 // ---- identities ----------------------------------------------------------------------
 
 /// The inode's birth time in ns (statx), or 0 where the filesystem has none.
-fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> i128 {
+fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> Result<i128> {
     let result = match fd {
         Some(fd) => rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME),
         None => rustix::fs::statx(
@@ -288,27 +288,25 @@ fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> i128 {
     };
     match result {
         Ok(stat) if stat.stx_mask & StatxFlags::BTIME.bits() != 0 => {
-            stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128
+            Ok(stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128)
         }
-        _ => 0,
+        Ok(_) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(0),
+        Err(errno) => Err(errno.into()),
     }
 }
 
 /// `dev:inode:birth time` of a directory (an open fd, or a path without
 /// following a final symlink); "" without a birth time (fail closed).
-fn directory_identity(fd: Option<&OwnedFd>, path: &[u8]) -> String {
+fn directory_identity(fd: Option<&OwnedFd>, path: &[u8]) -> Result<String> {
     let stat = match fd {
         Some(fd) => rustix::fs::fstat(fd),
         None => rustix::fs::lstat(paths::os(path)),
-    };
-    let Ok(stat) = stat else {
-        return String::new();
-    };
-    let born = birth_time(fd, path);
+    }?;
+    let born = birth_time(fd, path)?;
     if born > 0 {
-        format!("{}:{}:{}", stat.st_dev, stat.st_ino, born)
+        Ok(format!("{}:{}:{}", stat.st_dev, stat.st_ino, born))
     } else {
-        String::new()
+        Ok(String::new())
     }
 }
 
@@ -387,8 +385,12 @@ pub fn repository_identity(repo: &[u8]) -> String {
     if directories.is_empty() {
         return String::new();
     }
-    let mut parts = vec![directory_identity(None, repo)];
-    parts.extend(directories.iter().map(|dir| directory_identity(None, dir)));
+    let mut parts = vec![directory_identity(None, repo).unwrap_or_default()];
+    parts.extend(
+        directories
+            .iter()
+            .map(|dir| directory_identity(None, dir).unwrap_or_default()),
+    );
     combined_identity(parts)
 }
 
@@ -504,8 +506,8 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     let identity = combined_identity(
         opened
             .iter()
-            .map(|(fd, _)| directory_identity(Some(fd), b""))
-            .collect(),
+            .map(|(fd, path)| directory_identity(Some(fd), path))
+            .collect::<Result<Vec<_>>>()?,
     );
     let env = vec![
         ("GIT_DIR", git_path),

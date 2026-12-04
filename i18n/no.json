@@ -242,5 +242,11 @@
   },
   "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.": "%1 ble ikke hentet: Git ville arbeidet i en annen mappe enn den som vises; hent det fra raden.",
   "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.": "%1 ble ikke hentet: «Hent alle» fikk ikke sjekket hvilken mappe Git ville arbeidet i; hent det fra raden.",
-  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Klareringen er lagret, men prosjektene endret seg, så «Hent alle» startet ikke. Prøv «Hent alle» igjen."
+  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Klareringen er lagret, men prosjektene endret seg, så «Hent alle» startet ikke. Prøv «Hent alle» igjen.",
+  "A trust change is in progress. Try again.": "En endring av godkjenningene pågår. Prøv igjen.",
+  "Could not save local repository trust.": "Kunne ikke lagre lokale godkjenninger.",
+  "Could not load local repository trust. Check the state file and try again.": "Kunne ikke lese lokale godkjenninger. Kontroller tilstandsfilen og prøv igjen.",
+  "Could not verify local repository approvals. Check that bubblewrap works and try again.": "Kunne ikke bekrefte lokale godkjenninger. Sjekk at bubblewrap virker og prøv igjen.",
+  "Could not check the saved repositories. Check folder access and try again.": "Kunne ikke kontrollere de lagrede prosjektene. Sjekk tilgangen til mappene og prøv igjen.",
+  "The repository trust migration marker is damaged. Restore the marker from a local backup.": "Markørfilen for overføring av prosjektgodkjenninger er skadet. Gjenopprett den fra en lokal sikkerhetskopi."
 }

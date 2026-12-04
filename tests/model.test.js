@@ -93,8 +93,11 @@ test('clean repositories whose last fetch failed stay listed with their error', 
 
 test('per-repository trust: entries carry path and identity', () => {
   const a = {path: '/a', identity: '1:2:3'}, b = {path: '/b', identity: '4:5:6'}
-  assert.deepEqual(Model.trustedRepositories({trustedRepositories: [a, '/legacy', {path: 'rel', identity: 'x'}, {path: '/c'}, a, b]}), [a, b])
-  assert.deepEqual(Model.trustedRepositories({}), [])
+  assert.equal(Model.migrationEntries({trustedRepositories: [{path: 'rel', identity: '1'}]}, '/home/me'), null)
+  assert.deepEqual(Model.migrationEntries({trustedRepositories: [{...a, path: '~/repo'}, b]}, '/home/me'), [{...a, path: '/home/me/repo'}, b])
+  assert.deepEqual(Model.migrationEntries({trustedRepositories: ['/old/path', '~/old', b]}, '/home/me'), [b])
+  assert.equal(Model.migrationEntries({trustedRepositories: ['relative', b]}, '/home/me'), null)
+  assert.deepEqual(Model.migrationEntries({}), [])
   assert.deepEqual(Model.withTrust([a], b, true), [a, b])
   assert.deepEqual(Model.withTrust([a, b], a, false), [b])
   assert.deepEqual(Model.withTrust([a], {path: '/a', identity: '9:9:9'}, true), [{path: '/a', identity: '9:9:9'}])
@@ -140,7 +143,7 @@ test('Settings lists repositories using LFS, every other trusted one found, and 
   assert.deepEqual(Model.withTrust(trusted, assets, true).map(e => e.path), ['/home/me/site', '/gone', '/home/me/assets'])
   assert.deepEqual(Model.withTrust(trusted, assets, false), trusted)
   assert.deepEqual(Model.withTrust(trusted, listed[1], false), [trusted[0]])
-  assert.deepEqual(Model.trustedRepositories({trustedRepositories: trusted}), trusted)
+  assert.deepEqual(Model.migrationEntries({trustedRepositories: trusted}), trusted)
 })
 
 test('Pull all asks about the pullable repositories not trusted at their current identity', () => {
@@ -190,19 +193,6 @@ test('status rows carry optional usesLfs/trusted booleans', () => {
   assert.equal(parsed.repos[0].usesLfs, false)
   assert.equal(parsed.repos[0].trusted, false)
   assert.equal(Model.parseStatus(JSON.stringify({ok:true, repos:[{...row, usesLfs:'yes'}]})).ok, false)
-})
-
-test('trust edits compose over the newest queued save (untrust B then C)', () => {
-  const A = {path:'/a', identity:'1:1:1'}, B = {path:'/b', identity:'2:2:2'}, C = {path:'/c', identity:'3:3:3'}
-  const effective = {trustedRepositories: [A, B, C]}
-  let waiting = []
-  // First edit while another save is in flight: queued.
-  const first = Model.withTrust(Model.trustBase(effective, waiting), B, false)
-  waiting = [{key: 'inotifyEnabled', value: false}, {key: 'trustedRepositories', value: first}]
-  const second = Model.withTrust(Model.trustBase(effective, waiting), C, false)
-  assert.deepEqual(second, [A], 'B must stay untrusted')
-  // The old composition (effective settings only) restored B:
-  assert.deepEqual(Model.withTrust(Model.trustedRepositories(effective), C, false), [A, B])
 })
 
 test('fetch helper output is validated before reporting', () => {

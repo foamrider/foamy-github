@@ -21,8 +21,7 @@
       "refreshIntervalSec": 30,
       "fetchIntervalSec": 900,
       "repositoryFolders": [],
-      "inotifyEnabled": true,
-      "trustedRepositories": []
+      "inotifyEnabled": true
     },
     "schema": [
       {

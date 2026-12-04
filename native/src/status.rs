@@ -273,7 +273,7 @@ pub struct Trust {
     pub entries: Vec<(Vec<u8>, String)>,
 }
 
-fn identity_ok(identity: &str) -> bool {
+pub(crate) fn identity_ok(identity: &str) -> bool {
     let parts: Vec<&str> = identity.split('|').collect();
     (2..=3).contains(&parts.len())
         && parts.iter().all(|part| {

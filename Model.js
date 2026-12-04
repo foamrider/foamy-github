@@ -119,22 +119,47 @@ function displayedRepos(repos) {
   })
 }
 
-// Trusted repositories from settings: [{ path, identity }] (absolute path plus
-// the Git directory identity reported by the helper). Bare paths from an
-// earlier build carry no identity and are dropped (untrusted again).
-function trustedRepositories(settings) {
-  var value = settings ? settings.trustedRepositories : undefined
-  var list = value === undefined || value === null ? [] : JSON.parse(JSON.stringify(value))
-  if (!Array.isArray(list)) return []
-  var out = []
-  for (var i = 0; i < list.length && out.length < 256; i++) {
-    var item = list[i]
-    if (item && typeof item === "object" && typeof item.path === "string" && item.path.charAt(0) === "/"
-        && typeof item.identity === "string" && item.identity !== ""
-        && !out.some(function(entry) { return entry.path === item.path }))
-      out.push({ path: item.path, identity: item.identity })
-  }
-  return out
+// ASCII JSON preserves Linux filename bytes across Qt's stdin boundary.
+// Its string length is also the exact number of bytes sent to a helper.
+function helperJson(value) {
+  return JSON.stringify(value).replace(/[^\x00-\x7f]/g, function(unit) {
+    return "\\u" + ("000" + unit.charCodeAt(0).toString(16)).slice(-4)
+  })
+}
+
+// An argv element has its own byte limit. Keep valid UTF-8 compact and
+// escape only the isolated surrogate units used to carry filename bytes.
+function argumentJson(value) {
+  return JSON.stringify(value).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, function(chars) {
+    return chars.length === 2 ? chars : "\\u" + chars.charCodeAt(0).toString(16)
+  })
+}
+
+// A QString cannot carry an unpaired surrogate through a process argv.
+function repositoryArgs(path) {
+  return /[\uD800-\uDFFF]/.test(path) ? ["--repository-json", argumentJson(path)] : [path]
+}
+
+// A legacy list is only a migration candidate. The native store checks the
+// canonical path and pinned identity on this machine before importing it.
+function migrationEntries(settings, home) {
+  var raw = settings && settings.trustedRepositories
+  if (raw === undefined || raw === null) return []
+  if (typeof raw !== "object" || !Number.isInteger(raw.length) || raw.length < 0 || raw.length > 256) return null
+  // Qt may expose a sequence wrapper; reject other array-like objects.
+  var rows = Array.isArray(raw) ? raw : JSON.parse(JSON.stringify(raw))
+  if (!Array.isArray(rows)) return null
+  // Early releases saved a path with no identity. Such rows grant nothing.
+  var list = rows.filter(function(entry) {
+    return typeof entry !== "string" || !(entry.startsWith("/") || entry.startsWith("~/"))
+  }).map(function(entry) {
+    if (!entry || typeof entry.path !== "string") return null
+    var path = entry.path
+    if (path.startsWith("~/") && home && home.startsWith("/"))
+      path = home.replace(/\/+$/, "") + path.slice(1)
+    return { path: path, identity: entry.identity }
+  })
+  return validTrustedList(list) === true ? list : null
 }
 
 function isTrusted(list, repo) {
@@ -153,16 +178,6 @@ function trustRevoked(before, now) {
   }
   var kept = parse(now)
   return parse(before).some(function(entry) { return !isTrusted(kept, entry) })
-}
-
-// The list a trust edit must start from: the newest queued save of
-// trustedRepositories if one waits behind an in-flight save, else the
-// effective settings (saved + in flight). Composing over anything older
-// would undo an earlier queued edit (untrust B, then C, restoring B).
-function trustBase(effectiveSettings, waiting) {
-  var queued = (waiting || []).filter(function(item) { return item && item.key === "trustedRepositories" })
-  return queued.length > 0 ? trustedRepositories({ trustedRepositories: queued[queued.length - 1].value })
-    : trustedRepositories(effectiveSettings)
 }
 
 // What a fetch helper run means: "busy", "done" (with failures) or "error".
@@ -210,7 +225,7 @@ function messageText(messages, tr, tn) {
 
 // The trusted list with `repo` (its path and identity) added or removed.
 function withTrust(list, repo, trusted) {
-  var out = (list || []).filter(function(entry) { return entry.path !== repo.path })
+  var out = (list || []).filter(function(entry) { return entry.path !== repo.path || (!trusted && entry.identity !== repo.identity) })
   if (trusted && repo.identity) out.push({ path: String(repo.path), identity: String(repo.identity) })
   return out
 }
@@ -385,9 +400,6 @@ function parseFolderRows(rows) {
 // Schema fields of the two list settings, validated here (Preferences.js
 // holds the others; Service.fields joins them).
 var listFields = [{
-  key: "trustedRepositories", type: "array", maxItems: 256, defaultValue: [],
-  validate: function(value) { return validTrustedList(value) }
-}, {
   key: "repositoryFolders", type: "array", maxItems: 32, defaultValue: [],
   validate: function(value) { var parsed = parseFolderRows(value); return parsed.error ? parsed.error : true }
 }]
@@ -423,11 +435,10 @@ if (typeof module !== "undefined") {
     canPull: canPull,
     pullableRepos: pullableRepos,
     pullAllErrors: pullAllErrors,
-    trustedRepositories: trustedRepositories,
+    migrationEntries: migrationEntries,
     withTrust: withTrust,
     isTrusted: isTrusted,
     trustRevoked: trustRevoked,
-    trustBase: trustBase,
     fetchOutcome: fetchOutcome,
     actionMessage: actionMessage,
     messageText: messageText,

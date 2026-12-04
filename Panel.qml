@@ -6,6 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "kit"
 import "Model.js" as Model
+import "kit/FoamyNative.js" as FoamyNative
 
 // Foamy GitHub bar widget: one per bar (4.5 draws a bar per monitor). State
 // and Git helpers live in the Service singleton, once per shell; the
@@ -108,24 +109,14 @@ Panel {
     moduleName: root.moduleName
     fields: root.fields
     settings: root.settings
-    onSaved: function (key) {
-      if (key === "trustedRepositories" && root.legacyMigrating) {
-        root.legacyMigrating = false
-        root.legacyMigrated = true
-        prefs.save("trustRepositoryConfig", false)
-      }
-    }
-    onFailed: function (key) {
-      if (key === "trustedRepositories" && root.legacyMigrating)
-        root.legacyMigrating = false
-    }
   }
   // A list hand-edited into an invalid shape reads as empty, and FoamyPrefs
   // refuses to replace it (that would drop every entry): say so, and keep its
   // editor locked until shell.json is fixed.
   readonly property bool foldersLocked: prefs.storedProblem("repositoryFolders") !== ""
-  readonly property bool trustLocked: prefs.storedProblem("trustedRepositories") !== ""
-  readonly property string storedError: foldersLocked ? "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json." : trustLocked ? "The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json." : ""
+  readonly property bool trustLocked: !Service.localTrust.ready
+  readonly property string storedError: foldersLocked ? "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json." : Service.localTrust.error
+  readonly property bool retryLocalTrust: trustLocked && !Service.localTrust.busy && !foldersLocked && settingsError === "" && prefs.error === "" && Service.localTrust.error !== "" && Service.localTrust.error !== FoamyNative.UNAVAILABLE_TEXT
   readonly property string pageError: settingsError !== "" ? settingsError : prefs.error !== "" ? FoamyI18n.t(prefs.error) : storedError !== "" ? FoamyI18n.t(storedError) : ""
 
   function save(key, value) {
@@ -142,10 +133,8 @@ Panel {
   function setTrusted(repo, trusted) {
     if (!repo || !repo.path || !repo.identity)
       return
-    if (trustLocked) {
-      settingsError = FoamyI18n.t("The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.")
+    if (trustLocked)
       return
-    }
     var path = String(repo.path)
     var entry = {
       path: path,
@@ -163,7 +152,7 @@ Panel {
         identityCheck.repo = null
         identityCheck.running = false
       }
-      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), entry, false))
+      saveTrustEntry(entry, false)
       return
     }
     if (Service.helperUnavailable) {
@@ -200,7 +189,7 @@ Panel {
     identityCheck.activeGeneration = gen
     identityCheck.repo = next
     identityDeadline.restart()
-    identityCheck.command = identityCommandOverride.length > 0 ? identityCommandOverride : Service.helperCommand(["identity", next.path])
+    identityCheck.command = identityCommandOverride.length > 0 ? identityCommandOverride : Service.helperCommand(["identity"].concat(Model.repositoryArgs(next.path)))
     identityCheck.running = true
     if (!identityCheck.running && identityCheck.activeGeneration === gen)
       finishIdentityCheck(gen, -1, false)
@@ -219,7 +208,7 @@ Panel {
     if (Service.markUnavailable(exitCode))
       root.settingsError = FoamyI18n.t(Service.operationError)
     else if (!timedOut && exitCode === 0 && current !== "" && current === checked.identity)
-      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), checked, true))
+      root.saveTrustEntry(checked, true)
     else
       root.settingsError = FoamyI18n.t("Repository changed; refresh and try again.")
     if (!identityCheck.running)
@@ -262,40 +251,11 @@ Panel {
     }
   }
 
-  // One-time migration of the old global "Trust repository config" switch:
-  // after the first complete scan, the Git LFS repositories found then become
-  // trusted (the only place trust still shows), and the switch is cleared.
-  property bool legacyMigrated: false
-  property bool legacyMigrating: false
-  function migrateLegacyTrust() {
-    if (legacyMigrated || legacyMigrating || !member.isLeader || !Service.legacyTrustAll)
-      return
-    // Clearing the switch without the list saved would drop that trust.
-    if (trustLocked)
-      return
-    if (Service.lastChecked <= 0 || Service.status.ok === false || Service.refreshing)
-      return
-    // Over a queued save of the list (Trust and pull's), not instead of it.
-    var trusted = Model.trustBase(prefs.effectiveSettings, prefs.waiting)
-    Service.repos.forEach(function (repo) {
-      if (repo && repo.usesLfs === true && repo.identity)
-        trusted = Model.withTrust(trusted, repo, true)
+  function saveTrustEntry(entry, trusted) {
+    Service.localTrust.edit(entry, trusted, function (ok, message) {
+      if (!ok && Service.localTrust.ready)
+        root.settingsError = FoamyI18n.t(message)
     })
-    legacyMigrating = true
-    if (!prefs.save("trustedRepositories", trusted))
-      legacyMigrating = false
-  }
-  Connections {
-    target: Service
-    // The watcher delivers status while `refreshing` is still true, so also
-    // retry when a refresh finishes (live monitoring and timed polling alike).
-    function onLastCheckedChanged() {
-      Qt.callLater(root.migrateLegacyTrust)
-    }
-    function onRefreshingChanged() {
-      if (!Service.refreshing)
-        Qt.callLater(root.migrateLegacyTrust)
-    }
   }
 
   // Pull all's trust prompt. Pull all pulls only repositories with a saved
@@ -320,8 +280,7 @@ Panel {
   property var trustPromptTargets: []
   property string trustPromptFolders: ""
   property string trustPromptError: ""
-  // Our save of the prompt's trust until the last save of the list left
-  // reports (see trustSaveLeft): { entries, targets, folders }.
+  // The exact approvals and targets for the local write in progress.
   property var trustSave: null
   // { targets, leftOut, trust: entries or null, folders, timedOut }
   property var pendingPullAll: null
@@ -380,44 +339,30 @@ Panel {
   function acceptTrustPrompt() {
     if (trustPrompt === null || trustPromptSaving)
       return
-    if (trustLocked) {
-      trustPromptError = FoamyI18n.t("The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.")
+    if (trustLocked || Service.localTrust.busy) {
+      trustPromptError = FoamyI18n.t(Service.localTrust.error || "A trust change is in progress. Try again.")
       return
     }
-    var list = Model.trustBase(prefs.effectiveSettings, prefs.waiting)
+    var before = Service.trustedRepositories
+    var list = before
     trustPrompt.forEach(function (entry) {
       list = Model.withTrust(list, entry, true)
     })
     trustPromptError = ""
-    // Set first: an inline save reports `saved` before save() returns.
+    // Keep the targets even if the user closes the prompt during the write.
     trustSave = {
       entries: trustPrompt,
       targets: trustPromptTargets,
       folders: trustPromptFolders
     }
-    if (!prefs.save("trustedRepositories", list) && trustSave !== null)
-      trustSaveFailed(prefs.error)
+    Service.localTrust.save(before, list, function (ok, message) {
+      if (ok)
+        root.trustSaved(Service.trustedRepositories)
+      else
+        root.trustSaveFailed(message)
+    })
   }
   function trustSaveFailed(error) {
-    if (trustSaveLeft())
-      return
-    var save = trustSave
-    var effective = Model.trustedRepositories(prefs.effectiveSettings)
-    // A failed Settings edit can keep an approval the prompt already saved.
-    if (save.entries.every(function (entry) {
-      return Model.isTrusted(effective, entry)
-    })) {
-      trustSaved(prefs.effectiveSettings.trustedRepositories)
-      return
-    }
-    // Only the prompt can retry one of its approvals that was never saved.
-    var failed = prefs.lastFailed
-    if (failed && failed.key === "trustedRepositories" && save.entries.some(function (entry) {
-      return Model.isTrusted(failed.value, entry) && !Model.isTrusted(effective, entry)
-    })) {
-      prefs.lastFailed = null
-      prefs.error = ""
-    }
     trustSave = null
     // While it saved, the prompt stayed open through changes: offer the
     // answer again only for what it still shows.
@@ -432,22 +377,11 @@ Panel {
     else
       Service.reportPullAllProblem(label)
   }
-  // A save of the list is still to report: queued, or running while another
-  // one reports (a save refused at once reports during save()). The last
-  // one left is the prompt's, or a later save the queue merged it into.
-  function trustSaveLeft() {
-    return prefs.waiting.some(function (item) {
-      return item.key === "trustedRepositories"
-    }) || (prefs.inFlight && prefs.current !== null && prefs.current.key === "trustedRepositories")
-  }
   function trustSaved(value) {
     var save = trustSave
     trustSave = null
-    var saved = Model.trustedRepositories({
-      trustedRepositories: value
-    })
     var kept = save.entries.every(function (entry) {
-      return Model.isTrusted(saved, entry)
+      return Model.isTrusted(value, entry)
     })
     // Cancelled while the save ran: the trust is saved, nothing pulls.
     if (trustPrompt === null) {
@@ -531,10 +465,6 @@ Panel {
     function onTrustArgumentsChanged() {
       Qt.callLater(root.runPendingPullAll)
     }
-    // Under the legacy switch the arguments stay "*" while the list changes.
-    function onTrustedRepositoriesChanged() {
-      Qt.callLater(root.runPendingPullAll)
-    }
     function onBusyChanged() {
       Qt.callLater(root.runPendingPullAll)
     }
@@ -559,25 +489,6 @@ Panel {
     function onUntrustedPullableChanged() {
       if (root.trustPrompt !== null && !root.trustPromptSaving && Model.promptKey(Service.untrustedPullable) !== Model.promptKey(root.trustPrompt))
         root.cancelTrustPrompt()
-    }
-  }
-  Connections {
-    target: prefs
-    // Only the last save of the list left decides (see trustSaveLeft).
-    function onSaved(key, value) {
-      if (key !== "trustedRepositories")
-        return
-      // A successful newer list supersedes a failed one, even after the prompt closes.
-      if (prefs.lastFailed && prefs.lastFailed.key === key) {
-        prefs.lastFailed = null
-        prefs.error = ""
-      }
-      if (root.trustSave !== null && !root.trustSaveLeft())
-        root.trustSaved(value)
-    }
-    function onFailed(key, value, error) {
-      if (key === "trustedRepositories" && root.trustSave !== null)
-        root.trustSaveFailed(error)
     }
   }
   onEditingSettingsChanged: if (editingSettings)
@@ -768,13 +679,14 @@ Panel {
     body: Component {
       GithubView {
         service: Service
+        trustedList: Service.trustedRepositories
         settings: prefs.effectiveSettings
         queue: prefs
         opened: root.opened
         editingSettings: root.editingSettings
         saving: prefs.busy
         settingsError: root.pageError
-        retryable: root.settingsError === "" && prefs.canRetry
+        retryable: root.retryLocalTrust || (root.settingsError === "" && prefs.canRetry)
         browsing: root.folderPickActive || folderPicker.running
         foldersLocked: root.foldersLocked
         trustLocked: root.trustLocked
@@ -811,7 +723,12 @@ Panel {
         onBrowseRequested: function (index) {
           root.browseFolder(index)
         }
-        onRetryRequested: prefs.retry()
+        onRetryRequested: {
+          if (root.retryLocalTrust)
+            Service.localTrust.reload()
+          else
+            prefs.retry()
+        }
         onSwitchPanelRequested: function (direction) {
           root.switchPanel(direction)
         }

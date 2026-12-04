@@ -242,5 +242,11 @@
   },
   "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.": "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.",
   "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.": "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.",
-  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again."
+  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.",
+  "A trust change is in progress. Try again.": "A trust change is in progress. Try again.",
+  "Could not save local repository trust.": "Could not save local repository trust.",
+  "Could not load local repository trust. Check the state file and try again.": "Could not load local repository trust. Check the state file and try again.",
+  "Could not verify local repository approvals. Check that bubblewrap works and try again.": "Could not verify local repository approvals. Check that bubblewrap works and try again.",
+  "Could not check the saved repositories. Check folder access and try again.": "Could not check the saved repositories. Check folder access and try again.",
+  "The repository trust migration marker is damaged. Restore the marker from a local backup.": "The repository trust migration marker is damaged. Restore the marker from a local backup."
 }

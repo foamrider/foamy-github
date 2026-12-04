@@ -164,7 +164,8 @@ ShellRoot {
       var service = Plugin.Service
       var view = panel.popup.bodyItem
       if (phase === 0) {
-        if (service.repos.length < 5 || service.busy || view === null) return
+        if (!service.localTrust.ready || service.repos.length < 5 || service.busy || view === null
+            || service.repos.filter(function(repo) { return repo.trusted }).length !== 4) return
         // A pull has its own checkout budget even when a short push would time out.
         service.actionTimeoutMs = 1
         check(service.pullableRepos.length === 4, "four clean clones can pull: " + service.pullableRepos.length)
@@ -210,11 +211,19 @@ ShellRoot {
         phase = 31
       } else if (phase === 31) {
         if (!swapEpsilon.done) return
-        panel.settings = Object.assign({}, panel.settings, { trustedRepositories: shell.trusted.map(function(entry) {
+        var before = service.localTrust.entries
+        var next = before.map(function(entry) {
           return entry.path === "@EPSILON@" ? { path: entry.path, identity: "@REPLACEMENT_ID@" } : entry
-        }) })
-        check(service.trustArguments.indexOf("@REPLACEMENT_ID@") >= 0, "the replacement is approved: " + service.trustArguments)
-        release.running = true
+        })
+        phase = 32
+        service.localTrust.save(before, next, function(ok) {
+          check(ok && service.trustedRepositories.some(function(entry) {
+            return entry.path === "@EPSILON@" && entry.identity === "@REPLACEMENT_ID@"
+          }), "the replacement is approved while alpha holds Pull all")
+          release.running = true
+        })
+      } else if (phase === 32) {
+        if (!release.done) return
         phase = 4
       } else if (phase === 4) {
         if (!release.done || service.pullingAll || service.busy) return

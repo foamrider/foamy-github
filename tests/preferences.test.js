@@ -169,7 +169,7 @@ test('the schema mirrors the manifest schema and defaults', () => {
 test('the service reads settings through the schema: an invalid value is the default, 0 turns refresh off', () => {
   const read = settings => plain(Prefs.values(fields, settings))
   assert.deepEqual(read({}), {inotifyEnabled:true, refreshIntervalSec:30, fetchIntervalSec:900,
-    trustRepositoryConfig:false, trustedRepositories:[], repositoryFolders:[]})
+    repositoryFolders:[]})
   assert.equal(read({refreshIntervalSec:0}).refreshIntervalSec, 0)
   assert.equal(read({refreshIntervalSec:5}).refreshIntervalSec, 5)
   assert.equal(read({refreshIntervalSec:3600}).refreshIntervalSec, 3600)
@@ -178,18 +178,13 @@ test('the service reads settings through the schema: an invalid value is the def
   for (const value of [0, 299, 86401, '900']) assert.equal(read({fetchIntervalSec:value}).fetchIntervalSec, 900, String(value))
   assert.equal(read({inotifyEnabled:false}).inotifyEnabled, false)
   assert.equal(read({inotifyEnabled:'false'}).inotifyEnabled, true)
-  assert.equal(read({trustRepositoryConfig:true}).trustRepositoryConfig, true)
-  assert.equal(read({trustRepositoryConfig:'true'}).trustRepositoryConfig, false)
 })
 
-test('repository folders and trusted repositories reach the helpers only when valid', () => {
+test('repository folders reach the helpers only when valid', () => {
   const read = (key, value) => plain(Prefs.value(fields, {[key]: value}, key))
   const folders = [{path:'~/GitHub', depth:3}, '/srv/legacy']
   assert.deepEqual(read('repositoryFolders', folders), folders)
   for (const value of [[{path:'relative', depth:2}], [{path:'/tmp', depth:6}], Array(33).fill('/tmp'), '~/GitHub', {}])
     assert.deepEqual(read('repositoryFolders', value), [], JSON.stringify(value))
-  const trusted = [{path:'/r/a', identity:'1:1:1|2:2:2'}]
-  assert.deepEqual(read('trustedRepositories', trusted), trusted)
-  for (const value of [['/r/a'], [{path:'r/a', identity:'1:1:1'}], [{path:'/r/a', identity:''}], 'x'])
-    assert.deepEqual(read('trustedRepositories', value), [], JSON.stringify(value))
+
 })

@@ -6,8 +6,9 @@
 //!
 //! ```text
 //! foamy-github-helper [status|fetch|push|pull|pull-all|identity] [REPOSITORY]
-//!                     [--folders-json JSON] [--trusted-json JSON] [--trust-repository-config]
-//! foamy-github-helper watch --folders-json JSON [--trusted-json JSON] [--trust-repository-config]
+//!                     [--folders-json JSON] [--trusted-json JSON] [--local-trust BYTES | --trust-repository-config]
+//! foamy-github-helper watch --folders-json JSON [--trusted-json JSON] [--local-trust BYTES | --trust-repository-config]
+//! foamy-github-helper trust-store  # bounded read, init, or update request on stdin
 //! foamy-github-helper pick-folder [TITLE [ACCEPT_LABEL]]
 //! ```
 //!
@@ -15,6 +16,8 @@
 //! prefixes. Errors in the arguments print a usage line and exit 2. Only
 //! push, pull and pull-all take a repository path (identity takes one too).
 //!
+//! - `--repository-json` can supply the path operand as a JSON string when
+//!   a filename includes bytes that Qt cannot represent in a process argv.
 //! - `--folders-json`: a JSON list of at most 32 folders, each an absolute
 //!   path, `~` or `~/…` (a bare string scans 2 levels) or
 //!   `{"path": …, "depth": 0..5}`; duplicates merge (larger depth). Default
@@ -25,6 +28,12 @@
 //!   that real path *and* identity run their own Git config (inside their
 //!   pinned namespace). `--trust-repository-config` (legacy) trusts all and
 //!   ignores `--trusted-json`.
+//! - `--local-trust BYTES`: read this many bytes of approved path-and-identity
+//!   pairs from stdin. Only pairs still present in the private store can be
+//!   used. For Pull all the input contains only the checkout shown for the step.
+//!   A watcher continues to accept refresh messages after these bytes.
+//! - `trust-store`: read, migrate or compare and update approvals using a
+//!   JSON request on stdin. Return the confirmed entries or a structured error.
 //!
 //! # Output and exit codes
 //!
@@ -152,6 +161,7 @@ mod portal;
 mod pystr;
 mod status;
 mod sync;
+mod trust_store;
 mod watch;
 
 use std::ffi::OsString;
@@ -166,9 +176,9 @@ use crate::json::Json;
 use crate::status::Trust;
 
 const USAGE: &str = "usage: foamy-github-helper [-h] [--folders-json FOLDERS_JSON] [--trusted-json TRUSTED_JSON] \
-[--trust-repository-config] [{status,fetch,push,pull,pull-all,identity}] [repository]";
+[--local-trust BYTES | --trust-repository-config] [{status,fetch,push,pull,pull-all,identity}] [repository | --repository-json JSON]";
 const WATCH_USAGE: &str = "usage: foamy-github-helper watch [-h] --folders-json FOLDERS_JSON [--trusted-json TRUSTED_JSON] \
-[--trust-repository-config]";
+[--local-trust BYTES | --trust-repository-config]";
 
 fn eprint_bytes(bytes: &[u8]) {
     let mut stderr = std::io::stderr().lock();
@@ -186,13 +196,17 @@ struct Arguments {
     positionals: Vec<Vec<u8>>,
     folders: Option<Vec<u8>>,
     trusted: Option<Vec<u8>>,
+    repository: Option<Vec<u8>>,
     trust_all: bool,
+    local_trust_bytes: Option<usize>,
     help: bool,
 }
 
 /// argparse's option handling for the three options and `-h`.
 fn parse(args: &[OsString]) -> Result<Arguments, String> {
-    const OPTIONS: [&str; 4] = [
+    const OPTIONS: [&str; 6] = [
+        "--repository-json",
+        "--local-trust",
         "--folders-json",
         "--trusted-json",
         "--trust-repository-config",
@@ -264,18 +278,47 @@ fn parse(args: &[OsString]) -> Result<Arguments, String> {
                         _ => return Err(format!("argument {option}: expected one argument")),
                     },
                 };
-                if option == "--folders-json" {
-                    parsed.folders = Some(value);
-                } else {
-                    parsed.trusted = Some(value);
+                match option {
+                    "--folders-json" => parsed.folders = Some(value),
+                    "--local-trust" => {
+                        let size = std::str::from_utf8(&value)
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|&n| (2..=trust_store::FILE_LIMIT as usize).contains(&n))
+                            .ok_or("Invalid local trust snapshot length")?;
+                        parsed.local_trust_bytes = Some(size);
+                    }
+                    "--repository-json" => {
+                        let invalid = "Expected an absolute repository path as a JSON string";
+                        if value.len() > 6 * git::MAX_METADATA_BYTES + 2 {
+                            return Err(invalid.into());
+                        }
+                        let Json::Str(path) = json::parse(&value).map_err(|_| invalid)? else {
+                            return Err(invalid.into());
+                        };
+                        if !path.starts_with(b"/")
+                            || path.len() > git::MAX_METADATA_BYTES
+                            || path.contains(&0)
+                        {
+                            return Err(invalid.into());
+                        }
+                        parsed.repository = Some(path);
+                    }
+                    _ => parsed.trusted = Some(value),
                 }
             }
         }
+    }
+    if parsed.local_trust_bytes.is_some() && (parsed.trust_all || parsed.trusted.is_some()) {
+        return Err("Use only one trust source with --local-trust".into());
     }
     Ok(parsed)
 }
 
 fn trust_of(parsed: &Arguments) -> Result<Trust, Error> {
+    if let Some(size) = parsed.local_trust_bytes {
+        return trust_store::load(size).map_err(|e| Error::Value(e.message));
+    }
     if parsed.trust_all {
         return Ok(Trust::all());
     }
@@ -288,6 +331,10 @@ fn main() -> ExitCode {
     let code = match args.first().map(|arg| arg.as_bytes()) {
         Some(b"exec-only") => exec_only(&args[1..]),
         Some(b"watch") => watch_main(&args[1..]),
+        Some(b"trust-store") => foamy_helper::json::run_bytes(
+            || trust_store::run(&args[1..]),
+            foamy_helper::json::error_reply,
+        ),
         Some(b"pick-folder") => foamy_helper::json::run(
             || portal::main("foamy-github-helper", &args[1..]),
             foamy_helper::json::error_reply,
@@ -311,7 +358,11 @@ fn status_main(args: &[OsString]) -> ExitCode {
     }
     let mut positionals = parsed.positionals.iter();
     let command = positionals.next().map_or(&b"status"[..], Vec::as_slice);
-    let repository = positionals.next();
+    let operand = positionals.next();
+    if operand.is_some() && parsed.repository.is_some() {
+        return usage_error(USAGE, "Supply the repository path only once");
+    }
+    let repository = operand.or(parsed.repository.as_ref());
     if let Some(extra) = positionals.next() {
         return usage_error(
             USAGE,
@@ -410,6 +461,9 @@ fn watch_main(args: &[OsString]) -> ExitCode {
             "{WATCH_USAGE}\n\nStream cached repository status after Linux filesystem changes."
         );
         return ExitCode::SUCCESS;
+    }
+    if parsed.repository.is_some() {
+        return usage_error(WATCH_USAGE, "watch does not take a repository path");
     }
     if let Some(extra) = parsed.positionals.first() {
         return usage_error(
