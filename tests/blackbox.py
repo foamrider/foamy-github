@@ -93,11 +93,7 @@ BWRAP = bool(shutil.which("bwrap", path=SYSTEM_PATH)) and _works(
 # Ubuntu 24.04's setpriv lacks Landlock flags on kernels that enforce it.
 # The shipped static helper needs only its own file to run its help command.
 _exec_probe = command("exec-only", "--allow", PREFIX[0], "--")
-LANDLOCK = (
-    not EMULATED
-    and _works([*_exec_probe, PREFIX[0], "-h"])
-    and not _works([*_exec_probe, "/usr/bin/true"])
-)
+LANDLOCK = not EMULATED and _works([*_exec_probe, PREFIX[0], "-h"]) and not _works([*_exec_probe, "/usr/bin/true"])
 
 needs_bwrap = unittest.skipUnless(BWRAP, "needs a working bubblewrap")
 needs_landlock = unittest.skipUnless(LANDLOCK, "needs Landlock in the helper (not under qemu-user)")
