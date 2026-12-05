@@ -26,6 +26,20 @@ run() {
 }
 skip() { echo "SKIP $*"; }
 
+# Ubuntu 24.04 ships the user-namespace policy for /usr/bin/bwrap as an extra
+# AppArmor profile. Provision it only on the disposable hosted runner.
+if ((ci)) && [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+  probe=(/usr/bin/bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc -- /usr/bin/true)
+  if ! "${probe[@]}"; then
+    sudo -n apt-get update || exit 1
+    sudo -n apt-get install -y --no-install-recommends bubblewrap apparmor-profiles || exit 1
+    if ! "${probe[@]}"; then
+      sudo -n apparmor_parser --add /usr/share/apparmor/extra-profiles/bwrap-userns-restrict || exit 1
+      "${probe[@]}" || exit 1
+    fi
+  fi
+fi
+
 run node --test tests/model.test.js tests/preferences.test.js
 run python3 -I -m unittest discover -s tests -p 'test_*.py'
 
