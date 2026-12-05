@@ -507,7 +507,8 @@ impl Row {
 /// a frozen minimal config, so a mid-check edit to the repository's config
 /// is invisible to Git (Landlock stays on as a second layer). Without it:
 /// require Landlock before reading even the config snapshot.
-pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
+/// Also returns the original read-only pin for inspecting config source paths.
+pub fn untrusted_status_policy(repo: &[u8]) -> Result<(Policy, Option<Arc<Pin>>)> {
     let pin = match pin::pin_readonly(repo) {
         Ok(pin) => pin,
         Err(error) => {
@@ -522,13 +523,13 @@ pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
                 "Automatic status needs bubblewrap or Landlock. Open this repository in lazygit.",
             ));
         }
-        return config::repository_policy(repo, None);
+        return Ok((config::repository_policy(repo, None)?, None));
     };
     let pin = Arc::new(pin);
     let mut policy = config::repository_policy(repo, Some(pin.clone()))?;
     let minimal = config::overlay_config(&policy.snapshot, false);
     policy.pin = Some(Arc::new(pin.with_config(config::config_text(&minimal))?));
-    Ok(policy)
+    Ok((policy, Some(pin)))
 }
 
 /// `dirty_entries`: porcelain v1 entries (a rename's second path is no entry).
@@ -682,7 +683,7 @@ fn repository_row(repo: &Repository, pin: Option<Arc<Pin>>) -> Row {
     let result = (|| {
         let policy = match pin {
             Some(pin) => Policy::trusted(pin),
-            None => untrusted_status_policy(&repo.path)?,
+            None => untrusted_status_policy(&repo.path)?.0,
         };
         inspect(repo, &policy, &mut row)
     })();

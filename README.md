@@ -80,13 +80,23 @@ Settings save in place (`bar.shell.updateEntryInline`, else `omarchy bar set`).
 A missing or out-of-range value (say, hand-edited) reads as its default.
 
 **Detect changes automatically** groups changes saved close together over
-300 ms and checks only the affected repositories. Ignored dependency/build
-directories and Git object stores aren't watched; Git worktrees and new
-repositories within the search depth are picked up. Opening the popup doesn't
-rescan while monitoring is live. If monitoring fails (for example, the system
-watch limit is reached), the panel says so, uses the timed refresh, and
-retries monitoring after 30 seconds, then 1, 2, 4… up to 30 minutes while it
-keeps failing.
+300 ms and checks only the affected repositories. It watches non-ignored
+worktree directories, directories with tracked files and Git metadata,
+including shared refs in linked worktrees and repository-specific config,
+ignore and attribute files. Git object stores are excluded. LFS storage,
+rerere caches and T3 checkpoint indexes are skipped except for the parent
+directories of explicitly configured inputs. Editing or replacing one of
+those inputs refreshes status. A repository with branch-conditioned config,
+a path Git must expand at runtime, a nonstandard submodule Git directory,
+a symlink in a configured input or submodule Git directory, or a hard-linked
+input file uses the broader metadata walk. It watches physical directories
+inside the existing roots.
+Large caches in these repositories can reach the same watch limit and trigger
+timed refresh. New repositories within the search depth are picked up.
+Opening the popup doesn't rescan while monitoring is live. If monitoring
+fails (for example, the watch limit is reached), the panel explains the
+failure and uses the configured timed refresh. It retries monitoring after
+30 seconds, then 1, 2, 4… up to 30 minutes while it keeps failing.
 
 On Omarchy 4.5, which draws a bar on every monitor, the status helper,
 filesystem watcher, timers and IPC target run once per shell, not once per
@@ -498,6 +508,7 @@ python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language 
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
 python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
 python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow or failed local save, migration and revocation across a restart
+python3 tests/runtime-watch-limit.py               # real watch limit, timed status and automatic recovery
 python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
 python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
 python3 tests/runtime-stored.py                    # invalid shared folder settings and corrupt local approvals are reported and preserved

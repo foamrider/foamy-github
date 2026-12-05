@@ -68,7 +68,7 @@ fi
 if ((ci || fast)); then
   skip "tests/runtime-*.py and the kit's i18n_runtime.py: offscreen Quickshell"
 else
-  for test in panel pullall trustprompt watcher lifecycle stored; do
+  for test in panel pullall trustprompt watcher watch-limit lifecycle stored; do
     run python3 "tests/runtime-$test.py"
   done
   if [[ -n ${FOAMY_KIT:-} ]]; then
