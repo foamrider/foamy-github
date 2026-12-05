@@ -54,6 +54,9 @@ ShellRoot {
     return found
   }
   function named(item, name) { return collect(item, function(i) { return i.objectName === name })[0] }
+  function trustGlyph() {
+    return collect(named(view(), "githubTrustPromptTrust"), function(i) { return i.visible && i.strokeWidth !== undefined })[0]
+  }
   function view() { return panel.popup.bodyItem }
   // Whether the item that has the popup window's keys is `ancestor` or inside it.
   function keysIn(ancestor) {
@@ -233,7 +236,10 @@ ShellRoot {
       ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
       check(prompted() === '["beta","delta","eta","zeta"]', "the new prompt names beta, delta, eta and zeta: " + prompted())
       // Trust and pull saves exactly the shown ones, at the shown identities.
-      named(view(), "githubTrustPromptTrust").clicked()
+      var trust = named(view(), "githubTrustPromptTrust")
+      check(trustGlyph().name === "check", "Trust and pull shows its checkmark before saving")
+      ev.mouseClick(trust, trust.width / 2, trust.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+      check(trustGlyph().name === "refresh-cw", "Trust and pull shows the loading indicator while saving")
       check(store.busy && panel.trustPromptSaving && idle(), "Pull all waits for the local write")
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 1 }] })
       gate.start("ok")
@@ -294,6 +300,7 @@ ShellRoot {
     // (b) Tab and Return answer Trust and pull.
     { ready: function() { return panel.trustPrompt !== null && !panel.trustPromptSaving }, run: function(service) {
       var trust = named(view(), "githubTrustPromptTrust")
+      check(trustGlyph().name === "check" && trustGlyph().rotation === 0, "failed trust write restores the upright checkmark for retry")
       for (var i = 0; i < 6 && !keysIn(trust); i++) ev.keyClick(Qt.Key_Tab, Qt.NoModifier, -1)
       check(keysIn(trust), "Tab reaches Trust and pull")
       ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
