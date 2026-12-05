@@ -644,14 +644,14 @@ ShellRoot {
       view.moveRequested(0, 1)
       check(lfs && lfs.hasCursor, "lfs: Down: its LFS button")
       check(keysBorders(view) === '["githubLfsButton"]', "lfs: Down: the keys' border on the LFS button: " + keysBorders(view))
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(view.lfsNotePath === "@REPO@", "lfs: Enter opens the note: " + view.lfsNotePath)
       view.moveRequested(0, 1)
       var trust = named(view, "githubTrustButton")
       check(trust && trust.hasCursor, "lfs: Down: Trust this repository")
       check(keysBorders(view) === '["githubTrustButton"]', "lfs: Down: the keys' border on Trust: " + keysBorders(view))
       var identities = count("start identity")
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       until(function() { return count("start identity") > identities && !service.localTrust.busy && service.trustedRepositories.length === 1 }, "lfs: the trust is saved", function() {
         var last = service.trustedRepositories[0]
         check(last.path === trustRepo[0].path && last.identity === trustRepo[0].identity,
@@ -682,7 +682,7 @@ ShellRoot {
       check(keysBorders(view) === '["settings"]', "lfs: Up: the keys' border on Settings: " + keysBorders(view))
       firstRow(view).hovered()
       view.moveRequested(0, 1)
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       view.moveRequested(0, 1)
       var trust = named(view, "githubTrustButton")
       check(trust && trust.hasCursor && keysBorders(view) === '["githubTrustButton"]',

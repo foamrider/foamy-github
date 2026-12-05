@@ -196,7 +196,7 @@ ShellRoot {
         if (!unsetUpstream.done) return
         check(cursorAt(view) === "pull all" && named(view, "pullAllAction").actionEnabled, "Up twice: back on Pull all, which can run")
         check(named(view, "pullAllAction").border.width > 0, "Up twice: Pull all draws the keys' border")
-        view.activateRequested()
+        view.activateRequested(Qt.NoModifier)
         check(service.pullingAll && service.repositoryActionRunning, "Enter on Pull all starts it")
         // P while it runs starts nothing more (the clones' heads show it).
         view.textKey("p", Qt.NoModifier)
@@ -258,7 +258,7 @@ ShellRoot {
         check(cursorAt(view) === "gamma", "Up from Pull all: gamma's row: " + cursorAt(view))
         var gamma = rows(view).gamma
         console.log("FOAMY GAMMA " + (gamma ? gamma.repo.path : ""))
-        view.activateRequested()
+        view.activateRequested(Qt.NoModifier)
         check(!panel.opened, "opening lazygit closes the popup")
         stop()
         finish()
