@@ -119,22 +119,47 @@ function displayedRepos(repos) {
   })
 }
 
-// Trusted repositories from settings: [{ path, identity }] (absolute path plus
-// the Git directory identity reported by the helper). Bare paths from an
-// earlier build carry no identity and are dropped (untrusted again).
-function trustedRepositories(settings) {
-  var value = settings ? settings.trustedRepositories : undefined
-  var list = value === undefined || value === null ? [] : JSON.parse(JSON.stringify(value))
-  if (!Array.isArray(list)) return []
-  var out = []
-  for (var i = 0; i < list.length && out.length < 256; i++) {
-    var item = list[i]
-    if (item && typeof item === "object" && typeof item.path === "string" && item.path.charAt(0) === "/"
-        && typeof item.identity === "string" && item.identity !== ""
-        && !out.some(function(entry) { return entry.path === item.path }))
-      out.push({ path: item.path, identity: item.identity })
-  }
-  return out
+// ASCII JSON preserves Linux filename bytes across Qt's stdin boundary.
+// Its string length is also the exact number of bytes sent to a helper.
+function helperJson(value) {
+  return JSON.stringify(value).replace(/[^\x00-\x7f]/g, function(unit) {
+    return "\\u" + ("000" + unit.charCodeAt(0).toString(16)).slice(-4)
+  })
+}
+
+// An argv element has its own byte limit. Keep valid UTF-8 compact and
+// escape only the isolated surrogate units used to carry filename bytes.
+function argumentJson(value) {
+  return JSON.stringify(value).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, function(chars) {
+    return chars.length === 2 ? chars : "\\u" + chars.charCodeAt(0).toString(16)
+  })
+}
+
+// A QString cannot carry an unpaired surrogate through a process argv.
+function repositoryArgs(path) {
+  return /[\uD800-\uDFFF]/.test(path) ? ["--repository-json", argumentJson(path)] : [path]
+}
+
+// A legacy list is only a migration candidate. The native store checks the
+// canonical path and pinned identity on this machine before importing it.
+function migrationEntries(settings, home) {
+  var raw = settings && settings.trustedRepositories
+  if (raw === undefined || raw === null) return []
+  if (typeof raw !== "object" || !Number.isInteger(raw.length) || raw.length < 0 || raw.length > 256) return null
+  // Qt may expose a sequence wrapper; reject other array-like objects.
+  var rows = Array.isArray(raw) ? raw : JSON.parse(JSON.stringify(raw))
+  if (!Array.isArray(rows)) return null
+  // Early releases saved a path with no identity. Such rows grant nothing.
+  var list = rows.filter(function(entry) {
+    return typeof entry !== "string" || !(entry.startsWith("/") || entry.startsWith("~/"))
+  }).map(function(entry) {
+    if (!entry || typeof entry.path !== "string") return null
+    var path = entry.path
+    if (path.startsWith("~/") && home && home.startsWith("/"))
+      path = home.replace(/\/+$/, "") + path.slice(1)
+    return { path: path, identity: entry.identity }
+  })
+  return validTrustedList(list) === true ? list : null
 }
 
 function isTrusted(list, repo) {
@@ -153,16 +178,6 @@ function trustRevoked(before, now) {
   }
   var kept = parse(now)
   return parse(before).some(function(entry) { return !isTrusted(kept, entry) })
-}
-
-// The list a trust edit must start from: the newest queued save of
-// trustedRepositories if one waits behind an in-flight save, else the
-// effective settings (saved + in flight). Composing over anything older
-// would undo an earlier queued edit (untrust B, then C, restoring B).
-function trustBase(effectiveSettings, waiting) {
-  var queued = (waiting || []).filter(function(item) { return item && item.key === "trustedRepositories" })
-  return queued.length > 0 ? trustedRepositories({ trustedRepositories: queued[queued.length - 1].value })
-    : trustedRepositories(effectiveSettings)
 }
 
 // What a fetch helper run means: "busy", "done" (with failures) or "error".
@@ -210,7 +225,7 @@ function messageText(messages, tr, tn) {
 
 // The trusted list with `repo` (its path and identity) added or removed.
 function withTrust(list, repo, trusted) {
-  var out = (list || []).filter(function(entry) { return entry.path !== repo.path })
+  var out = (list || []).filter(function(entry) { return entry.path !== repo.path || (!trusted && entry.identity !== repo.identity) })
   if (trusted && repo.identity) out.push({ path: String(repo.path), identity: String(repo.identity) })
   return out
 }
@@ -225,12 +240,77 @@ function pullableRepos(repos) {
   return (repos || []).filter(canPull)
 }
 
-// Repositories Settings → Git LFS lists, by label: only those that use Git
-// LFS. Trust records of other repositories (one that stopped using LFS, or
-// isn't found) are kept as they are, never pruned; they just aren't listed.
-function lfsRepos(repos) {
-  return (repos || []).filter(function(repo) { return !!repo && repo.usesLfs === true })
+// The warning line after Pull all, as message data: first the repositories
+// left out because they aren't trusted (their labels in one text, with the
+// way forward), then how many can't be trusted at all (no identity), then
+// each failure as it came.
+function pullAllErrors(skipped, failures, unapprovable) {
+  var left = skipped.length === 0 ? [] : [{
+    label: "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row.",
+    values: [skipped.join(", ")],
+    count: skipped.length
+  }]
+  // Those that can't be trusted (no identity) are only counted.
+  var untrustable = unapprovable > 0 ? [{
+    label: "%1 repositories can't be trusted, so Pull all didn't pull them; pull each from its row.",
+    values: [unapprovable],
+    count: unapprovable
+  }] : []
+  return left.concat(untrustable, failures)
+}
+
+// What Settings → Trusted repositories lists, by label: the repositories
+// found that use Git LFS (trust can be turned on there), every other
+// repository found that `trusted` covers at its current identity, and every
+// saved approval no found repository matches (its checkout is missing,
+// offline or replaced), marked `missing`, so that any approval can be
+// removed. Trust can only be removed for a repository without LFS; Pull all
+// asks for it.
+function trustListRepos(repos, trusted) {
+  var found = (repos || []).filter(function(repo) { return !!repo && (repo.usesLfs === true || isTrusted(trusted, repo)) })
+  var missing = (trusted || []).filter(function(entry) { return !isTrusted(found, entry) })
+    .map(function(entry) {
+      var parts = String(entry.path).split("/").filter(function(part) { return part !== "" })
+      return { label: parts.length > 0 ? parts[parts.length - 1] : String(entry.path), path: String(entry.path), identity: String(entry.identity), missing: true }
+    })
+  return found.concat(missing)
     .sort(function(a, b) { return String(a.label).toLowerCase() < String(b.label).toLowerCase() ? -1 : 1 })
+}
+
+// The repositories a Pull all would pull, as { label, path, identity }: what
+// the prompt binds the pull to.
+function pullTargets(pullable) {
+  return (pullable || []).filter(function(repo) { return !!repo })
+    .map(function(repo) { return { label: String(repo.label || repo.name || repo.path), path: String(repo.path), identity: String(repo.identity || "") } })
+}
+
+// What Pull all asks about before it starts: the repositories it would pull
+// that `trusted` doesn't cover at their current identity, as { label, path,
+// identity }. One without an identity (no birth time, no bubblewrap) can't be
+// trusted, so it isn't asked about (see unapprovablePullable).
+function untrustedPullable(pullable, trusted) {
+  return pullTargets((pullable || []).filter(function(repo) { return !!repo && !!repo.identity && !isTrusted(trusted, repo) }))
+}
+
+// The repositories Pull all would pull that can't be trusted: without an
+// identity there is nothing to approve, so the helper leaves them out and the
+// prompt names them apart.
+function unapprovablePullable(pullable) {
+  return pullTargets((pullable || []).filter(function(repo) { return !!repo && !repo.identity }))
+}
+
+// The approvals a Pull all step carries: only the one for its own path at
+// the identity the step was queued with (none when that one is gone).
+function stepApprovals(trusted, repo) {
+  return (trusted || []).filter(function(entry) {
+    return !!entry && !!repo && entry.path === String(repo.path) && entry.identity === String(repo.identity || "") && entry.identity !== ""
+  })
+}
+
+// One text per prompt list, to tell whether a list changed (paths and
+// identities, in order).
+function promptKey(entries) {
+  return JSON.stringify((entries || []).map(function(entry) { return [entry.path, entry.identity] }))
 }
 
 // Validation for the trustedRepositories setting.
@@ -320,9 +400,6 @@ function parseFolderRows(rows) {
 // Schema fields of the two list settings, validated here (Preferences.js
 // holds the others; Service.fields joins them).
 var listFields = [{
-  key: "trustedRepositories", type: "array", maxItems: 256, defaultValue: [],
-  validate: function(value) { return validTrustedList(value) }
-}, {
   key: "repositoryFolders", type: "array", maxItems: 32, defaultValue: [],
   validate: function(value) { var parsed = parseFolderRows(value); return parsed.error ? parsed.error : true }
 }]
@@ -357,15 +434,20 @@ if (typeof module !== "undefined") {
     displayedRepos: displayedRepos,
     canPull: canPull,
     pullableRepos: pullableRepos,
-    trustedRepositories: trustedRepositories,
+    pullAllErrors: pullAllErrors,
+    migrationEntries: migrationEntries,
     withTrust: withTrust,
     isTrusted: isTrusted,
     trustRevoked: trustRevoked,
-    trustBase: trustBase,
     fetchOutcome: fetchOutcome,
     actionMessage: actionMessage,
     messageText: messageText,
-    lfsRepos: lfsRepos,
+    trustListRepos: trustListRepos,
+    untrustedPullable: untrustedPullable,
+    unapprovablePullable: unapprovablePullable,
+    stepApprovals: stepApprovals,
+    pullTargets: pullTargets,
+    promptKey: promptKey,
     validTrustedList: validTrustedList,
     syncErrorText: syncErrorText
   }

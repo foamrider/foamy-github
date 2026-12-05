@@ -9,7 +9,7 @@ Item {
   id: preview
   required property QtObject bar
   required property Item anchorItem
-  property var previewStates: ["repositories", "lfs-untrusted", "lfs-trusted", "clean", "clean-warning", "empty", "unavailable", "settings", "settings-first", "settings-lfs", "settings-no-lfs", "settings-error", "fetching", "pulled"]
+  property var previewStates: ["repositories", "lfs-untrusted", "lfs-trusted", "clean", "clean-warning", "empty", "unavailable", "settings", "settings-first", "settings-lfs", "settings-no-lfs", "settings-error", "fetching", "pulled", "trust-prompt", "trust-prompt-many", "trust-prompt-saving"]
   property string previewState: "repositories"
   property int settleMs: previewState === "settings-lfs" || previewState === "settings-no-lfs" ? 1500 : 600
   readonly property var popup: previewPopup
@@ -58,6 +58,29 @@ Item {
       syncError: "fatal: unable to access 'https://git.example.com/infra.git/': Could not resolve host: git.example.com"
     })]
 
+  // Pull all's trust prompt: one repository, or many with long paths.
+  readonly property var promptOne: [
+    {
+      label: "Work/api-gateway",
+      path: "/home/me/GitHub/Work/api-gateway",
+      identity: "65:16:1"
+    }
+  ]
+  readonly property var promptMany: ["Work/api-gateway", "Personal/foamy-weather", "Clients/northwind-traders/infrastructure-as-code-terraform-modules", "Experiments/a-repository-with-an-unusually-long-name-that-wraps", "Personal/dotfiles-archive"].map(function (label, index) {
+    return {
+      label: label,
+      path: "/home/me/Projects/very/deeply/nested/workspace/folders/" + label,
+      identity: "65:" + (index + 100) + ":1"
+    }
+  })
+  // "trust-prompt-many" also names one that can't be trusted (no identity).
+  readonly property var promptUnapprovable: [
+    {
+      label: "Mounts/nfs-share",
+      path: "/mnt/share/Mounts/nfs-share",
+      identity: ""
+    }
+  ]
   readonly property bool lfsTrusted: previewState === "lfs-trusted"
   readonly property var lfsSample: [row("Personal/game-assets", "main", 0, 0, 12, {
       usesLfs: true,
@@ -107,20 +130,22 @@ Item {
       key: "%1 has no upstream branch",
       values: ["Work/docs"]
     }, "")
+    // "pulled": also two repositories that can't be trusted (no identity).
     readonly property var pullFailures: [
       {
         label: "fatal: '/home/me/GitHub/old-host/notes.git' does not appear to be a git repository"
       },
       refusal]
-    readonly property string lastError: unavailable || warned ? "Live monitoring unavailable; using timed refresh." : pulled ? Model.messageText(pullFailures, FoamyI18n.t, FoamyI18n.tn) : ""
+    readonly property string lastError: unavailable || warned ? "Live monitoring unavailable; using timed refresh." : pulled ? Model.messageText(Model.pullAllErrors([], pullFailures, 2), FoamyI18n.t, FoamyI18n.tn) : ""
     readonly property double lastChecked: preview.now
     readonly property string actionStatus: pulled ? FoamyI18n.tn("Pulled %1 repositories", 1) : ""
     readonly property bool syncing: fetching
     readonly property bool refreshing: false
     readonly property bool repositoryActionRunning: false
     readonly property bool busy: fetching
-    // Every repository found (Settings lists only those using LFS: neither
-    // .dotfiles nor Work/old-site, which stopped using LFS but keeps its trust record).
+    // Every repository found. Settings lists those using LFS and the other
+    // trusted ones: Work/old-site, which stopped using LFS and keeps its
+    // trust, not .dotfiles.
     // "settings-first" is a new user's: no folders saved, so none.
     readonly property var repos: preview.previewState === "settings-first" ? [] : preview.previewState === "settings-no-lfs" ? preview.sample : [preview.row(".dotfiles", "main", 0, 0, 1, {
         identity: "65:512:1"
@@ -136,8 +161,12 @@ Item {
         trusted: true,
         identity: "65:4096:1"
       })]
-    readonly property var lfsRepos: Model.lfsRepos(repos)
     readonly property var pullableRepos: Model.pullableRepos(affectedRepos)
+    readonly property var untrustedPullable: Model.untrustedPullable(pullableRepos.map(function (repo) {
+      return Object.assign({
+        identity: "65:" + repo.label.length + ":1"
+      }, repo)
+    }), preview.trusted)
     readonly property bool pullingAll: false
     function fetch() {
     }
@@ -156,6 +185,7 @@ Item {
     open: true
     body: Component {
       Plugin.GithubView {
+        trustedList: preview.trusted
         service: mock
         settings: ({
             repositoryFolders: preview.previewState === "settings-first" ? [] : [
@@ -170,13 +200,17 @@ Item {
             ],
             inotifyEnabled: true,
             refreshIntervalSec: 30,
-            fetchIntervalSec: 900,
-            trustedRepositories: preview.trusted
+            fetchIntervalSec: 900
           })
         opened: true
         editingSettings: preview.previewState.indexOf("settings") === 0
         settingsError: preview.previewState === "settings-error" ? "Couldn't save the setting." : ""
         retryable: preview.previewState === "settings-error"
+        trustPrompt: preview.previewState === "trust-prompt" || preview.previewState === "trust-prompt-saving" ? preview.promptOne : preview.previewState === "trust-prompt-many" ? preview.promptMany : null
+        trustPromptSaving: preview.previewState === "trust-prompt-saving"
+        trustPromptUnapprovable: preview.previewState === "trust-prompt-many" ? preview.promptUnapprovable : []
+        allRepositories: mock.repos
+        untrustedPullable: mock.untrustedPullable
       }
     }
   }

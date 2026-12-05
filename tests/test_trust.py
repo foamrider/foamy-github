@@ -18,8 +18,10 @@ import unittest
 
 from blackbox import (
     BWRAP,
+    CATALOGS,
     LANDLOCK,
     REAL_GIT,
+    SYSTEM_PATH,
     HelperTest,
     assert_cataloged,
     command,
@@ -268,11 +270,8 @@ class TrustModelTest(Case):
         self.repo_git("config", "protocol.ext.allow", "always")
         tree = self.repo_git("rev-parse", "HEAD^{tree}").strip()
         (self.path / ".git/objects" / tree[:2] / tree[2:]).unlink()
-        # The variants run Git through a wrapper (so without the exec
-        # restriction) and without bubblewrap (so on the repository's own
-        # config): older Git ignores GIT_NO_LAZY_FETCH, so only the transport
-        # overrides stop it; with GIT_NO_LAZY_FETCH alone the transports stay
-        # as the repository says.
+        # The wrapped variants use the pinned namespace with one of the
+        # transport safeguards removed from the Git fixture.
         for name, wrapper in (
             ("full", None),
             ("older Git", {"drop_env": ["GIT_NO_LAZY_FETCH"]}),
@@ -285,7 +284,6 @@ class TrustModelTest(Case):
                     fake.unlink()
                 if wrapper:
                     self.git_wrapper(**wrapper)
-                    self.without_bwrap()
                 self.status_row()
                 self.watch_plan()
                 self.assertNotRun()
@@ -306,13 +304,12 @@ class TrustModelTest(Case):
         (self.path / ".gitattributes").write_text("*.txt filter=a=b\n")
         self.repo_git("config", "filter.a=b.clean", str(self.script("clean", "cat")))
         self.dirty_tracked_file()
-        for sandbox in (True, False):  # every layer, then the per-name overrides alone
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
                     self.without_bwrap()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_filter_name_empty_is_neutralised(self):
@@ -321,13 +318,12 @@ class TrustModelTest(Case):
         self.repo_git("config", "filter..clean", f"{self.script('clean')} %f; cat")
         self.repo_git("config", "filter..required", "true")
         self.dirty_tracked_file()
-        for sandbox in (True, False):  # every layer, then the per-name overrides alone
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
                     self.without_bwrap()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_filter_name_with_invalid_utf8_bytes_is_neutralised(self):
@@ -338,14 +334,13 @@ class TrustModelTest(Case):
         self.repo_git(b"config", b"filter.x\xff.clean", os.fsencode(f"{self.script('clean')} %f; cat"))
         self.repo_git(b"config", b"filter.x\xff.required", b"true")
         self.dirty_tracked_file()
-        for sandbox in (True, False):
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
-                    self.without_bwrap()  # the per-name overrides alone
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
+                    self.without_bwrap()
                 row = self.status_row()
                 self.assertFalse(row["trusted"])
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_non_utf8_branch_and_upstream_round_trip(self):
@@ -455,7 +450,7 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
                 if not exec_restricted:
                     self.git_wrapper()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], BWRAP or (exec_restricted and LANDLOCK), row["error"])
                 self.assertNotRun()
 
     @unittest.skipUnless(shutil.which("git-lfs"), "git-lfs is not installed")
@@ -501,15 +496,6 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
         self.assertTrue(row["complete"], row["error"])  # the failed filter passes content through
         self.assertEqual(row["dirtyCount"], 2)
         self.assertNotRun()
-        # Without the namespace overlay and the exec restriction (no bubblewrap,
-        # no Landlock) this race is real: the README documents it as the
-        # residual risk of that fallback.
-        self.repo_git("config", "--unset", "include.path")
-        self.without_bwrap()
-        self.git_wrapper()
-        self.on_git(lambda: self.repo_git("config", "include.path", str(included)), after=self.SNAPSHOT)
-        self.status_row()
-        self.assertTrue(self.marker.exists(), "control: the race fires without the sandbox")
 
     def test_sandbox_blocks_every_program_and_required_filters_fail_closed(self):
         (self.path / ".gitattributes").write_text("*.txt filter=race\n")
@@ -607,7 +593,7 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
         self.assertEqual(self.identity(self.path), "")
         row = self.status_row(trust_all=True)
         self.assertIs(row["trusted"], False)
-        self.assertTrue(row["complete"], row["error"])
+        self.assertEqual(row["complete"], LANDLOCK, row["error"])
         for trust_all in (False, True):
             with self.subTest(trust_all=trust_all):
                 result = self.fetched(trust_all=trust_all)
@@ -1339,12 +1325,15 @@ esac''',
         self.on_git(swap)
         result = self.fetched()
         # The path is a symlink by the next Git command: bubblewrap refuses to
-        # mount the pinned worktree there, so nothing runs after the swap. The
-        # text is bubblewrap's own; a bubblewrap update or a helper that
-        # detects the swap itself changes it.
+        # mount the pinned worktree there, so nothing runs after the swap.
+        # Older bubblewrap reports the failed bind instead of naming the symlink.
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["attempts"], 0, result)
-        self.assertIn("Can't mount on symlink destination", result["message"], result)
+        self.assertRegex(
+            result["message"],
+            r"bwrap: Can't (?:mount on symlink destination|bind mount .* on .*: "
+            r"Unable to mount source on destination: No such file or directory)",
+        )
         self.assertEqual(
             self.repo_git("rev-parse", "refs/remotes/origin/main", cwd=victim).strip(),
             victim_before,
@@ -1714,9 +1703,10 @@ esac''',
 class LifecycleTest(HelperTest):
     def test_sigterm_kills_running_git_children(self):
         # Plain Git (no namespace) so the fake's PID is the host's.
-        self.without_bwrap()
         pidfile = self.root / "child.pid"
-        self.fake("git", f"echo $$ > {pidfile}.tmp && mv {pidfile}.tmp {pidfile}\nexec sleep 30")
+        fifo = self.root / "wait"
+        os.mkfifo(fifo)
+        self.unpinned_git_fixture(f'echo "$BASHPID" > "{pidfile}"\nread -r -t 30 <> "{fifo}"')
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
         helper = subprocess.Popen(
@@ -1726,7 +1716,9 @@ class LifecycleTest(HelperTest):
             stderr=subprocess.DEVNULL,
         )
         deadline = time.monotonic() + 10
-        while not pidfile.exists() and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
             time.sleep(0.02)
         child = int(pidfile.read_text())
         helper.send_signal(signal.SIGTERM)
@@ -1742,9 +1734,7 @@ class LifecycleTest(HelperTest):
         self.fail("git child outlived the helper")
 
     def test_sigterm_removes_the_syncing_marker(self):
-        self.without_bwrap()
-        pidfile = self.root / "child.pid"
-        self.fake("git", f"echo $$ > {pidfile}.tmp && mv {pidfile}.tmp {pidfile}\nexec sleep 30")
+        self.fake("git", "exec sleep 30")
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
         helper = subprocess.Popen(
@@ -2055,6 +2045,499 @@ class PerRepositoryTrustTest(HelperTest):
                 self.assertIn(b"Trusted repositories must be", result.stderr)
         # Bare paths from an earlier build trust nothing.
         self.assertFalse(self.row(repo, trusted=[str(repo)])["trusted"])
+
+
+class PullAllTest(Case):
+    """Pull all pulls each repository as one `pull-all` step. Nobody chose
+    that repository, so the step runs its own Git config (here a post-merge
+    hook, fsmonitor, ssh and credential commands that drop the marker) only
+    when it is trusted at its current identity. Otherwise no Git command
+    runs and the reply says it was left out. A row's Pull is the user's
+    choice of one repository and runs its config, as in a terminal."""
+
+    SKIPPED = "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row."
+
+    def setUp(self):
+        super().setUp()
+        remote = self.root / "remote.git"
+        self.git("clone", "-q", "--bare", self.path, remote, cwd=self.root)
+        upstream = self.root / "upstream"
+        self.git("clone", "-q", remote, upstream, cwd=self.root)
+        (upstream / "new.txt").write_text("new\n")
+        self.git("add", "new.txt", cwd=upstream)
+        self.git("commit", "-qm", "new", cwd=upstream)
+        self.git("push", "-q", "origin", "HEAD:main", cwd=upstream)
+        self.remote_head = self.head(upstream)
+        self.before = self.head()
+        self.repo_git("remote", "add", "origin", remote)
+        self.behind(self.path, self.evil)
+
+    def behind(self, repo, command):
+        """`repo` one commit behind its origin, with `command` as the
+        programs of its own Git config."""
+        self.git("fetch", "-q", "origin", cwd=repo)
+        self.git("branch", "-q", "--set-upstream-to=origin/main", cwd=repo)
+        hook = repo / ".git/hooks/post-merge"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\n{command}\n")
+        hook.chmod(0o755)
+        for key in ("core.fsmonitor", "core.sshCommand", "credential.helper"):
+            self.git("config", key, command, cwd=repo)
+
+    def head(self, repo=None):
+        return self.git("rev-parse", "HEAD", cwd=repo or self.path).strip()
+
+    def pull_all(self, trusted=None, trust_all=False):
+        return self.action("pull-all", self.path, [{"path": str(self.path), "depth": 0}], trusted, trust_all)
+
+    def assertLeftOut(self, code, result):
+        self.assertEqual(code, 1, result)
+        self.assertEqual(
+            result,
+            {
+                "ok": False,
+                "skipped": True,
+                "operation": "pull",
+                "message": CATALOGS["en"][self.SKIPPED]["one"].replace("%1", "repo"),
+                "key": self.SKIPPED,
+                "values": ["repo"],
+                "count": 1,
+            },
+        )
+        assert_cataloged(self, self.SKIPPED)
+        self.assertEqual(self.head(), self.before, "Pull all pulled a repository that isn't trusted")
+        self.assertNotRun()
+
+    def test_an_untrusted_repository_is_left_out_and_runs_nothing(self):
+        hook = self.git_hook()
+        for case, trusted in (
+            ("no trust", None),
+            ("trust revoked", []),
+            ("trust for another identity at this path", [{"path": str(self.path), "identity": "1:2:3|4:5:6"}]),
+        ):
+            with self.subTest(case):
+                hook.calls.clear()
+                self.assertLeftOut(*self.pull_all(trusted))
+                self.assertEqual(hook.calls, [], "Pull all ran Git in a repository that isn't trusted")
+        # The same repository's own Pull runs its config, as in a terminal.
+        code, result = self.action("pull", self.path, [{"path": str(self.path), "depth": 0}])
+        self.assertEqual((code, result["ok"], result["count"]), (0, True, 1), result)
+        self.assertEqual(self.head(), self.remote_head)
+        self.assertTrue(self.marker.exists(), "the row's Pull did not run the repository's hook")
+
+    @needs_bwrap
+    def test_a_trusted_repository_is_pulled_with_its_own_config(self):
+        code, result = self.pull_all(self.trust(self.path))
+        self.assertEqual(
+            (code, result["ok"], result["key"], result["values"]), (0, True, "Pulled %1 commits for %2", [1, "repo"])
+        )
+        self.assertEqual(self.head(), self.remote_head)
+        self.assertTrue(self.marker.exists(), "a trusted repository's hook did not run")
+
+    @needs_bwrap
+    def test_the_legacy_switch_approves_no_step(self):
+        # Codex: "trust every repository" saved no path and no identity, so it
+        # approves no Pull all step; only a saved approval does.
+        self.assertLeftOut(*self.pull_all(trust_all=True))
+
+    NO_BWRAP = "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row."
+    NO_SANDBOX = "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row."
+
+    def assertRefused(self, key, code, result):
+        self.assertEqual(
+            (code, result),
+            (1, {"ok": False, "message": key.replace("%1", "repo"), "key": key, "values": ["repo"]}),
+        )
+        assert_cataloged(self, key)
+        self.assertEqual(self.head(), self.before)
+        self.assertNotRun()
+
+    def test_without_bubblewrap_pull_all_says_it_needs_it(self):
+        # No pin, so no identity to check: even the legacy switch trusts
+        # nothing, and the text names the cause (not missing trust).
+        self.without_bwrap()
+        self.assertRefused(self.NO_BWRAP, *self.pull_all(trust_all=True))
+
+    @needs_bwrap
+    def test_without_the_pull_sandbox_pull_all_says_so(self):
+        # A bubblewrap that runs the read-only namespace but not the pull's.
+        trust = self.trust(self.path)
+        real_bwrap = shutil.which("bwrap", path=SYSTEM_PATH)
+        self.fake(
+            "bwrap",
+            f"""import os, sys
+if "--dev-bind" in sys.argv[1:]:
+  sys.exit(1)
+os.execv({real_bwrap!r}, [{real_bwrap!r}, *sys.argv[1:]])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        self.assertRefused(self.NO_SANDBOX, *self.pull_all(trust))
+
+    @needs_bwrap
+    def test_inherited_git_variables_dont_choose_the_repository(self):
+        # GIT_DIR and GIT_WORK_TREE in the helper's own environment (it was
+        # started from a hook, say) name another checkout, also behind, with
+        # its own hook: the approved step pulls only the approved one.
+        other = self.root / "other"
+        self.git("clone", "-q", self.root / "remote.git", other, cwd=self.root)
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=other)
+        other_ran = self.root / "other-ran"
+        # A staged change: a check that followed the variables would see
+        # "local changes" and refuse (staged before its config can run).
+        (other / "staged.txt").write_text("staged\n")
+        self.git("add", "staged.txt", cwd=other)
+        self.behind(other, f"touch {other_ran}")
+        other_head = self.head(other)
+        trust = self.trust(self.path)
+        self.env.update(GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other), GIT_INDEX_FILE=str(other / ".git/index"))
+        code, result = self.pull_all(trust)
+        self.assertEqual((code, result["ok"], result["values"]), (0, True, [1, "repo"]), result)
+        self.assertEqual(self.head(), self.remote_head)
+        self.assertEqual(self.head(other), other_head, "Pull all pulled the checkout the environment named")
+        self.assertFalse(other_ran.exists(), "Pull all ran the other checkout's hook")
+
+    ELSEWHERE = "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row."
+    UNCHECKED = "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row."
+
+    def with_core_worktree(self):
+        """The approved repository with a relative core.worktree: a copy of
+        its checkout at root/elsewhere (relative to the Git directory)."""
+        trust = self.trust(self.path)
+        elsewhere = self.root / "elsewhere"
+        shutil.copytree(self.path, elsewhere, ignore=shutil.ignore_patterns(".git"))
+        self.repo_git("config", "core.worktree", "../../elsewhere")
+        return trust, elsewhere
+
+    @needs_bwrap
+    def test_a_repository_with_core_worktree_is_left_out_when_its_other_tree_has_changes(self):
+        # The checks see the checkout at the path (clean); a pull that found
+        # its Git directory would update the other tree, with a change there.
+        trust, elsewhere = self.with_core_worktree()
+        (elsewhere / "file.txt").write_text("changed elsewhere\n")
+        self.assertRefused(self.ELSEWHERE, *self.pull_all(trust))
+        self.assertEqual((elsewhere / "file.txt").read_text(), "changed elsewhere\n")
+
+    @needs_bwrap
+    def test_a_repository_with_core_worktree_is_left_out_when_its_path_has_changes(self):
+        # The reverse: the checkout at the path has a change, the other tree
+        # is clean. The step says why, not "local changes".
+        trust, _elsewhere = self.with_core_worktree()
+        self.dirty_tracked_file()
+        self.assertRefused(self.ELSEWHERE, *self.pull_all(trust))
+
+    @needs_bwrap
+    def test_a_failed_check_of_where_git_works_pulls_nothing(self):
+        # Bubblewrap exits 1 for the check itself (its own error, not Git's
+        # answer): nothing is read as "fine" from an exit code.
+        trust, elsewhere = self.with_core_worktree()
+        real_bwrap = shutil.which("bwrap", path=SYSTEM_PATH)
+        self.fake(
+            "bwrap",
+            f"""import os, sys
+if "--show-toplevel" in sys.argv[1:]:
+  sys.exit(1)
+os.execv({real_bwrap!r}, [{real_bwrap!r}, *sys.argv[1:]])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        self.assertRefused(self.UNCHECKED, *self.pull_all(trust))
+        self.assertEqual(self.head(), self.before)
+        self.assertEqual((elsewhere / "file.txt").read_text(), (self.path / "file.txt").read_text())
+        self.assertFalse((elsewhere / "new.txt").exists(), "the other tree was pulled into")
+
+    @needs_bwrap
+    def test_folder_probe_and_pull_share_the_writable_namespace(self):
+        sentinel = self.root / "namespace-check"
+        sentinel.write_text("")
+        self.fake(
+            "git",
+            f"""import os, sys
+args = sys.argv[1:]
+label = "probe" if "--show-toplevel" in args else "pull" if "pull" in args else "read"
+try:
+    with open({str(sentinel)!r}, "a") as handle:
+        handle.write(label + "\\n")
+except OSError:
+    pass
+os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        self.assertPulledOne(self.path)
+        self.assertEqual(sentinel.read_text().splitlines(), ["probe", "pull"])
+
+    @needs_bwrap
+    def test_a_checkout_moved_before_the_folder_probe_stays_absent(self):
+        trust = self.trust(self.path)
+        moved = self.root / "moved"
+        bwrap = shutil.which("bwrap", path=SYSTEM_PATH)
+        self.fake(
+            "bwrap",
+            f"""import os, sys
+args = sys.argv[1:]
+if "--dev-bind" in args and args[-1] == "true":
+    os.rename({str(self.path)!r}, {str(moved)!r})
+os.execv({bwrap!r}, [{bwrap!r}, *args])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        code, result = self.pull_all(trust)
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(code, 1, result)
+        self.assertFalse(self.path.exists(), "the folder check recreated the old checkout path")
+
+    @needs_bwrap
+    def test_a_core_worktree_git_ignores_doesnt_refuse(self):
+        # Git honours core.worktree only from the repository's own config:
+        # one in the user's global config changes nothing, so it can't
+        # refuse a clean approved repository.
+        trust = self.trust(self.path)
+        self.global_config(f"[core]\n\tworktree = {self.root / 'elsewhere'}\n")
+        code, result = self.pull_all(trust)
+        self.assertEqual((code, result["ok"], result["values"]), (0, True, [1, "repo"]), result)
+        self.assertEqual(self.head(), self.remote_head)
+
+    def assertPulledOne(self, path):
+        code, result = self.action("pull-all", path, [{"path": str(path), "depth": 0}], self.trust(path))
+        self.assertEqual((code, result["ok"], result.get("count")), (0, True, 1), result)
+        self.assertEqual(self.head(path), self.remote_head)
+
+    @needs_bwrap
+    def test_a_linked_worktree_is_pulled(self):
+        linked = self.root / "linked"
+        # Without the repository's fsmonitor command, which would drop files
+        # into the new checkout.
+        self.repo_git("-c", "core.fsmonitor=false", "worktree", "add", "-q", "-b", "side", str(linked), "HEAD")
+        self.git("-c", "core.fsmonitor=false", "branch", "-q", "--set-upstream-to=origin/main", cwd=linked)
+        self.assertPulledOne(linked)
+
+    @needs_bwrap
+    def test_a_separate_git_directory_is_pulled(self):
+        separate = self.root / "separate"
+        self.git(
+            "clone",
+            "-q",
+            "--separate-git-dir",
+            self.root / "separate.git",
+            self.root / "remote.git",
+            separate,
+            cwd=self.root,
+        )
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=separate)
+        self.assertPulledOne(separate)
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=separate)
+        link = self.root / "linked-parent"
+        link.symlink_to(self.root, target_is_directory=True)
+        (separate / ".git").write_text(f"gitdir: {link}/separate.git\n")
+        self.assertPulledOne(separate)
+
+    def submodule_behind(self):
+        """`super` (approved) one commit behind its origin, whose new commit
+        moves the gitlink of `sub`. At super/sub an unapproved checkout of
+        the same commit sits, without the new one, with an ssh origin whose
+        `core.sshCommand` drops a marker: entering it to fetch runs that.
+        Every remote is local or fake (no network)."""
+        allow = ("-c", "protocol.file.allow=always")
+        source = self.root / "sub-source"
+        self.git("init", "-q", "-b", "main", source, cwd=self.root)
+        (source / "s.txt").write_text("one\n")
+        self.git("add", "s.txt", cwd=source)
+        self.git("commit", "-qm", "one", cwd=source)
+        sub_remote = self.root / "sub.git"
+        self.git("clone", "-q", "--bare", source, sub_remote, cwd=self.root)
+        upstream = self.root / "super-upstream"
+        self.git("init", "-q", "-b", "main", upstream, cwd=self.root)
+        self.git(*allow, "submodule", "add", "-q", str(sub_remote), "sub", cwd=upstream)
+        self.git("commit", "-qm", "add sub", cwd=upstream)
+        super_remote = self.root / "super.git"
+        self.git("clone", "-q", "--bare", upstream, super_remote, cwd=self.root)
+        self.git("remote", "add", "origin", super_remote, cwd=upstream)
+        self.git("fetch", "-q", "origin", cwd=upstream)
+        self.git("branch", "-q", "--set-upstream-to=origin/main", cwd=upstream)
+        approved = self.root / "super"
+        self.git("clone", "-q", super_remote, approved, cwd=self.root)
+        # The unapproved checkout at super/sub: sub's first commit only.
+        self.git("clone", "-q", "--no-local", sub_remote, approved / "sub", cwd=self.root)
+        self.sub_ran = self.root / "sub-ran"
+        for key, value in (
+            ("remote.origin.url", "ssh://example.invalid/sub"),
+            ("core.sshCommand", f"touch {self.sub_ran}; false"),
+        ):
+            self.git("config", key, value, cwd=approved / "sub")
+        # A new commit in sub, and one in super that moves the gitlink to it.
+        (source / "s.txt").write_text("two\n")
+        self.git("commit", "-qam", "two", cwd=source)
+        self.git("push", "-q", sub_remote, "main", cwd=source)
+        self.git(*allow, "-C", "sub", "pull", "-q", "origin", "main", cwd=upstream)
+        self.git("commit", "-qam", "move sub", cwd=upstream)
+        self.git("push", "-q", "origin", "main", cwd=upstream)
+        self.super_head = self.head(upstream)
+        return approved
+
+    def pull_super(self, approved):
+        code, result = self.action("pull-all", approved, [{"path": str(approved), "depth": 0}], self.trust(approved))
+        self.assertEqual((code, result["ok"]), (0, True), result)
+        self.assertEqual(self.head(approved), self.super_head)
+        self.assertFalse(self.sub_ran.exists(), "Pull all entered a submodule nobody approved")
+
+    @needs_bwrap
+    def test_a_pull_doesnt_enter_submodules_on_demand(self):
+        # Git's default fetch.recurseSubmodules=on-demand fetches in a
+        # submodule whose gitlink the fetched commits move.
+        self.pull_super(self.submodule_behind())
+
+    @needs_bwrap
+    def test_a_pull_doesnt_enter_submodules_with_submodule_recurse(self):
+        # submodule.recurse=true in the user's config enters every submodule,
+        # even when the superproject has nothing new to fetch.
+        approved = self.submodule_behind()
+        self.git("fetch", "-q", "--no-recurse-submodules", "origin", cwd=approved)
+        self.global_config("[submodule]\n\trecurse = true\n")
+        self.pull_super(approved)
+
+    @needs_bwrap
+    def test_a_repository_swapped_in_after_the_trust_check_is_not_pulled(self):
+        trust = self.trust(self.path)
+        hostile = self.root / "hostile"
+        self.git("clone", "-q", self.root / "remote.git", hostile, cwd=self.root)
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=hostile)
+        hostile_ran = self.root / "hostile-ran"
+        self.behind(hostile, f"touch {hostile_ran}")
+
+        def swap(argv):
+            # The first Git command after the status check.
+            if subcommand(argv) == [b"rev-parse", b"HEAD"] and hostile.exists():
+                os.rename(self.path, self.root / "aside")
+                os.rename(hostile, self.path)
+
+        self.git_hook(swap)
+        code, result = self.pull_all(trust)
+        self.assertEqual(
+            (code, result), (1, {"ok": False, "message": "The repository changed during the check. Try Refresh again."})
+        )
+        self.assertFalse(hostile_ran.exists(), "Pull all ran the swapped-in repository's config")
+        self.assertNotEqual(self.head(), self.remote_head, "Pull all pulled the swapped-in repository")
+
+    def swap_during_pull(self, when):
+        """Replaces the checkout at the path during the step, after its last
+        identity check: as the pull's namespace is set up (`when` "start";
+        without one, as Git starts and resolves `-C <path>`), in that
+        namespace as Git starts ("during"), or right after the pull ended,
+        before the step counts the commits ("after"). A `bwrap` and a `git`
+        in front of the real ones ask the test to swap and wait for it, so
+        the swap needs no hook in either checkout. The checkout swapped in is a partial
+        clone whose promisor remote's `core.sshCommand` drops a marker, as
+        does its post-merge hook: a pull there, or a Git command run there by
+        path (`rev-list` of a commit it lacks), runs that command."""
+        hostile = self.root / "hostile"
+        self.git("init", "-q", "-b", "main", hostile, cwd=self.root)
+        (hostile / "other.txt").write_text("other\n")
+        self.git("add", "other.txt", cwd=hostile)
+        self.git("commit", "-qm", "other", cwd=hostile)
+        self.hostile_head = self.head(hostile)
+        self.hostile_ran = self.root / "hostile-ran"
+        command = f"touch {self.hostile_ran}; false"
+        for key, value in (
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", "ssh://example.invalid/x"),
+            ("remote.origin.promisor", "true"),
+            ("core.sshCommand", command),
+        ):
+            self.git("config", key, value, cwd=hostile)
+        hook = hostile / ".git/hooks/post-merge"
+        hook.write_text(f"#!/bin/sh\n{command}\n")
+        hook.chmod(0o755)
+        ready, done = self.root / "swap-ready.fifo", self.root / "swap-done.fifo"
+        os.mkfifo(ready)
+        os.mkfifo(done)
+        flag = self.root / "swapped"
+        self.aside = self.root / "aside"
+
+        def swap():
+            with open(ready) as handle:
+                if handle.read() != "swap":
+                    return
+            os.rename(self.path, self.aside)
+            os.rename(hostile, self.path)
+            flag.touch()
+            with open(done, "w") as handle:
+                handle.write("done")
+
+        def unblock():
+            try:
+                fd = os.open(ready, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                return
+            os.close(fd)
+
+        thread = threading.Thread(target=swap, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(unblock)
+        # Asks for the swap once and waits until it is done.
+        ask = f"""def swap():
+  if os.path.exists({str(flag)!r}):
+    return
+  with open({str(ready)!r}, "w") as handle:
+    handle.write("swap")
+  with open({str(done)!r}) as handle:
+    handle.read()
+"""
+        self.fake(
+            "git",
+            f"""import os, subprocess, sys
+{ask}
+argv = sys.argv[1:]
+if "pull" in argv and {when!r} == "after":
+  code = subprocess.call([{REAL_GIT!r}, *argv])
+  swap()
+  sys.exit(code)
+if "pull" in argv:
+  swap()
+os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *argv])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        real_bwrap = shutil.which("bwrap", path=SYSTEM_PATH)
+        self.fake(
+            "bwrap",
+            f"""import os, sys
+{ask}
+argv = sys.argv[1:]
+if "pull" in argv and {when!r} == "start":
+  swap()
+os.execv({real_bwrap!r}, [{real_bwrap!r}, *argv])""",
+            interpreter="/usr/bin/python3 -I",
+        )
+        return flag
+
+    def assertPinnedPull(self, swapped, code, result):
+        self.assertTrue(swapped.exists(), "the checkout was not swapped during the pull")
+        self.assertFalse(self.hostile_ran.exists(), "Pull all ran the swapped-in checkout's config")
+        self.assertEqual(self.head(), self.hostile_head, "Pull all pulled the swapped-in checkout")
+        # The approved checkout, wherever it is now, is the one pulled and counted.
+        self.assertEqual(self.head(self.aside), self.remote_head)
+        self.assertEqual(
+            (code, result["ok"], result["key"], result["values"]), (0, True, "Pulled %1 commits for %2", [1, "repo"])
+        )
+
+    @needs_bwrap
+    def test_a_checkout_swapped_in_as_the_pull_starts_is_not_pulled(self):
+        trust = self.trust(self.path)
+        swapped = self.swap_during_pull("start")
+        self.assertPinnedPull(swapped, *self.pull_all(trust))
+
+    @needs_bwrap
+    def test_a_checkout_renamed_while_the_pull_starts_is_not_followed(self):
+        # Claude: in its namespace the pull starts in the pinned worktree, and
+        # with a plain .git nothing names the path, so a rename as Git starts
+        # leaves Git in the approved checkout.
+        trust = self.trust(self.path)
+        swapped = self.swap_during_pull("during")
+        self.assertPinnedPull(swapped, *self.pull_all(trust))
+
+    @needs_bwrap
+    def test_a_checkout_swapped_in_after_the_pull_is_not_read(self):
+        trust = self.trust(self.path)
+        swapped = self.swap_during_pull("after")
+        self.assertPinnedPull(swapped, *self.pull_all(trust))
 
 
 class ContainedFailureTest(HelperTest):

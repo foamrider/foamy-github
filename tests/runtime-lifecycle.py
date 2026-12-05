@@ -25,6 +25,8 @@ Scenes, one shell, each step waiting on an event (a timeout fails the run):
   and fetch that were started with it; the check is redone and the fetch
   runs again with the new trust, with no error. Granting trust stops
   neither, and the check started before the grant is never shown.
+- watch: a refresh requested during watcher replacement reaches the new watcher,
+  and buffered frames from a retired watcher are ignored.
 - folders: a check that a folder change overtook is never shown; the new
   folders are checked instead.
 - lfs: the row's LFS button, its note and "Trust this repository", with
@@ -130,6 +132,7 @@ trust=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[i]}" in
+    --local-trust) IFS= read -r -N "${args[i + 1]}" trust || exit 1 ;;
     --trusted-json) trust=${args[i + 1]-} ;;
     --trust-repository-config) trust='*' ;;
   esac
@@ -140,10 +143,13 @@ trap 'echo "term $sub $$" >> "$state/calls.log"; exit 143' TERM
 if grep -qx deadline "$state/block"; then
   case "$sub" in
     push)
-      export PATH="$state/bin"
+      export PATH="$state/bin:/usr/bin"
       exec @NATIVE@ push "$state/repo" --folders-json "[{\"path\":\"$state/repo\",\"depth\":0}]"
       ;;
     status)
+      if IFS= read -r -t 0.05 child < "$state/owned-child"; then
+        printf '%s\n' "$child" >> "$state/calls.log"
+      fi
       if flock -n "$state/child.lock" true; then
         echo "released child $$" >> "$state/calls.log"
       else
@@ -155,13 +161,16 @@ if grep -qx deadline "$state/block"; then
 fi
 # Before the settings arrive the Service runs with no folders: never held.
 if [ "$sub" = "identity" ] || [ "$sub" = "pick-folder" ] || [ "$folders" != "[]" ]; then
-  for ((i = 0; i < 600; i++)); do grep -qx "$sub" "$state/block" 2>/dev/null || break; sleep 0.05; done
+  gate=$sub
+  if [ "$sub" = watch ] && [ "$trust" != '[]' ]; then gate=replacement-watch; fi
+  for ((i = 0; i < 600; i++)); do grep -qx "$gate" "$state/block" 2>/dev/null || break; sleep 0.05; done
 fi
 case "$sub" in
   identity) echo "end identity $$" >> "$state/calls.log"; echo "1:2:3|1:2:3"; exit 0 ;;
   pick-folder) echo "end pick-folder $$" >> "$state/calls.log"; printf '{"ok":true,"path":"/foamy-picked"}\n'; exit 0 ;;
   watch)
     if [ "$trust" = "[]" ]; then
+      printf '%s\n' '[{"path":"@REPO@","identity":"1:2:3|1:2:3"}]' > "$state/trust.json"
       printf '%s\n' '{"ok":true,"frame":"change-trust"}' '{"ok":true,"frame":"obsolete"}'
     else
       printf '%s\n' '{"ok":true,"frame":"current"}'
@@ -171,7 +180,10 @@ case "$sub" in
         echo "retired watch $$" >> "$state/calls.log"
       }
       trap 'final_frame; exit 0' TERM
-      read -r -t 20 -n 1 || :
+      if IFS= read -r -t 20 request && [ "$request" = refresh ]; then
+        printf '%s\n' '{"ok":true,"frame":"rescanned"}'
+        read -r -t 20 -n 1 || :
+      fi
       final_frame
       exit 0
     fi
@@ -196,6 +208,23 @@ if grep -qx "$sub" "$state/fail" 2>/dev/null; then
   exit 1
 fi
 case "$sub" in
+  trust-store)
+    # Keep synthetic approvals across panel lifetimes. Native pinning and
+    # on-disk updates are exercised in runtime-panel with real checkouts.
+    exec python3 -c '
+import json, pathlib, sys
+store = pathlib.Path(sys.argv[1])
+request = json.loads(sys.stdin.readline())
+if request["op"] == "read" and not store.exists():
+    print(json.dumps({"ok":False,"code":"UNINITIALIZED"}))
+    sys.exit(1)
+if request["op"] == "update" or (request["op"] == "init" and not store.exists()):
+    store.write_text(json.dumps(request["entries"]))
+elif request["op"] not in ("init", "read"):
+    sys.exit(1)
+print(store.read_text())
+' "$state/trust.json"
+    ;;
   status)
     if [ "$folders" = "[]" ]; then
       printf '{"ok":true,"repoCount":0,"affectedCount":0,"repos":[]}\n'
@@ -256,7 +285,8 @@ ShellRoot {
     function onStatusChanged() {
       if (shell.staleTest && shell.staleTest()) shell.staleShown = true
       if (service.status.frame === "change-trust")
-        panel.settings = Object.assign(settingsWith(trustRepo), { inotifyEnabled: true })
+        // Deliver the local store notification between two buffered watcher frames.
+        service.localTrust.entries = trustRepo
     }
   }
   function watchStale(test) { staleShown = false; staleTest = test }
@@ -273,17 +303,22 @@ ShellRoot {
   }
 
   // Settings as Omarchy hands them over (assigned, key order fixed).
-  function settingsWith(trusted, folders) {
+  function settingsWith(folders) {
     return { repositoryFolders: folders || [{ depth: 1, path: "/foamy-test" }], inotifyEnabled: false,
-             refreshIntervalSec: 0, fetchIntervalSec: 86400, trustedRepositories: trusted }
+             refreshIntervalSec: 0, fetchIntervalSec: 86400 }
   }
   readonly property var trustRepo: [{ path: "@REPO@", identity: "1:2:3|1:2:3" }]
-  function newPanel(trusted) {
+  function saveTrust(entries, then) {
+    service.localTrust.save(service.localTrust.entries, entries, function(ok) {
+      check(ok, "saving the local trust fixture: " + service.localTrust.error)
+      if (then) then()
+    })
+  }
+  function newPanel() {
     var component = Qt.createComponent(Qt.resolvedUrl("plugin/Panel.qml"))
     if (component.status !== Component.Ready) { console.log("FOAMY FAIL load " + component.errorString()); Qt.quit(); return }
     var bar = barComponent.createObject(shell, { moduleName: "foamy.github" })
-    panel = component.createObject(host, { bar: bar, width: 40, height: 34 })
-    panel.settings = settingsWith(trusted)
+    panel = component.createObject(host, { bar: bar, width: 40, height: 34, settings: settingsWith() })
   }
   function dropPanel() { panel.destroy(); panel = null }
 
@@ -303,10 +338,15 @@ ShellRoot {
   // is ready) are done.
   function settled(trusted, then) {
     var fetches = count("end fetch")
-    newPanel(trusted)
-    until(function() {
-      return service.networkReady && service.repos.length === 1 && count("end fetch") > fetches && !service.busy
-    }, "a new panel settles", then)
+    newPanel()
+    until(function() { return service.localTrust.ready && !service.localTrust.busy }, "the local approvals load", function() {
+      saveTrust(trusted, function() {
+        until(function() {
+          return service.networkReady && service.repos.length === 1 && service.repos[0].trusted === (trusted.length > 0)
+            && count("end fetch") > fetches && !service.busy
+        }, "a new panel settles", then)
+      })
+    })
   }
 
   readonly property var steps: @STEPS@
@@ -348,7 +388,7 @@ ShellRoot {
     function(next) {
       block(["status"], function() {
         var started = count("start status")
-        newPanel([])
+        newPanel()
         until(function() { return service.refreshing && count("start status") > started && service.scannedFolders !== "[]" },
           "unload: the first scan runs", next)
       })
@@ -359,6 +399,7 @@ ShellRoot {
       until(function() { return !service.active && !service.refreshing && count("term status") > stopped },
         "unload: the scan is stopped", function() {
           check(service.operationError === "", "unload: a stopped scan leaves no error: " + service.operationError)
+          check(service.settings === null, "unload: the old leader settings are released")
           check(service.status.ok !== false, "unload: a stopped scan leaves no unavailable status")
           block([])
           next()
@@ -406,18 +447,34 @@ ShellRoot {
   // before the parser delivers the second or runs the queued restart.
   readonly property var watchSteps: [
     function(next) {
-      newPanel([])
+      // An automatic fetch would request another refresh when it finishes.
+      connectivityFile.setText("1\n")
+      until(function() { return !service.networkReady }, "watch: offline before startup", next)
+    },
+    function(next) {
+      newPanel()
       watchStale(function() { return service.status.frame === "obsolete" })
-      panel.settings = Object.assign(settingsWith([]), { inotifyEnabled: true })
-      until(function() { return service.monitoring && service.status.frame === "current" },
-        "watch: replacement runs with new trust", function() {
+      until(function() { return service.localTrust.ready && !service.localTrust.busy }, "watch: initial local trust loaded", function() {
+        block(["replacement-watch"], function() {
+          panel.settings = Object.assign(settingsWith(), { inotifyEnabled: true })
+          until(function() { return count("start watch") === 2 }, "watch: replacement started", function() {
+            service.refresh()
+            block([], next)
+          })
+        })
+      })
+    },
+    function(next) {
+      until(function() { return service.monitoring && service.status.frame === "rescanned" },
+        "watch: replacement handles the refresh requested before its first frame", function() {
           check(!staleShown, "watch: discarded buffered output after trust changed")
           dropPanel()
           until(function() { return !service.active && count("retired watch") === 1 },
             "watch: retired process wrote its last frame", function() {
               check(!staleShown && !service.monitoring, "watch: discarded output after unload")
               watchStale(null)
-              next()
+              connectivityFile.setText("4\n")
+              until(function() { return service.networkReady }, "watch: restore the fixture network", next)
             })
         })
     }
@@ -437,7 +494,7 @@ ShellRoot {
     },
     function(next) {
       var stopped = count("term status")
-      panel.settings = settingsWith([])
+      saveTrust([])
       until(function() { return count("term status") > stopped }, "trust: revoking stops the running check", function() {
         block([])
         until(function() { return !service.refreshing && service.repos.length === 1 && service.repos[0].trusted === false },
@@ -459,9 +516,10 @@ ShellRoot {
       // The running check ends on its own; its untrusted result is never
       // shown, and the check is redone with the trust.
       var pid = lastPid("start status")
-      panel.settings = settingsWith(trustRepo)
-      watchStale(function() { return service.repos.length === 1 && service.repos[0].trusted === false })
-      block([])
+      saveTrust(trustRepo, function() {
+        watchStale(function() { return service.repos.length === 1 && service.repos[0].trusted === false })
+        block([])
+      })
       // The held check ends on its own: a stopped one logs "term", never "end".
       until(function() {
         return !service.refreshing && service.repos.length === 1 && service.repos[0].trusted === true
@@ -484,7 +542,7 @@ ShellRoot {
       var stopped = count("term fetch")
       var ends = count("end fetch")
       var untrusted = untrustedFetches()
-      panel.settings = settingsWith([])
+      saveTrust([])
       until(function() { return count("term fetch") > stopped }, "trust: revoking stops the running fetch", function() {
         until(function() { return untrustedFetches() > untrusted }, "trust: the fetch runs again without the trust", function() {
           block([])
@@ -506,8 +564,7 @@ ShellRoot {
       // A revocation would stop the fetch at once, while it is still held.
       var pid = lastPid("start fetch")
       var started = count("start fetch")
-      panel.settings = settingsWith(trustRepo)
-      block([])
+      saveTrust(trustRepo, function() { block([]) })
       var seen = []
       until(function() { seen = calls(); return !service.busy && seen.indexOf("end fetch " + pid) >= 0 }, "trust: the fetch ends on its own", function() {
         check(seen.indexOf("term fetch " + pid) < 0 && seen.filter(function(l) { return l.indexOf("start fetch ") === 0 }).length === started,
@@ -531,7 +588,7 @@ ShellRoot {
     },
     function(next) {
       var started = count("start status")
-      panel.settings = settingsWith(trustRepo, otherFolders)
+      panel.settings = settingsWith(otherFolders)
       watchStale(function() { return service.repos.length === 1 && service.repos[0].label === "repo" })
       block([])
       // calls.log is read as of each poll: count the redone check there.
@@ -547,7 +604,7 @@ ShellRoot {
         })
     },
     function(next) {
-      panel.settings = settingsWith(trustRepo)
+      panel.settings = settingsWith()
       until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].label === "repo" }, "folders: back to the first folder", next)
     }
   ]
@@ -556,7 +613,7 @@ ShellRoot {
   // with the keys: LFS button, its note, "Trust this repository".
   readonly property var lfsSteps: [
     function(next) {
-      panel.settings = settingsWith([])
+      saveTrust([])
       panel.open()
       until(function() {
         return panel.popup.bodyItem !== null && !service.busy && service.repos.length === 1 && service.repos[0].trusted === false
@@ -590,33 +647,31 @@ ShellRoot {
       view.moveRequested(0, 1)
       check(lfs && lfs.hasCursor, "lfs: Down: its LFS button")
       check(keysBorders(view) === '["githubLfsButton"]', "lfs: Down: the keys' border on the LFS button: " + keysBorders(view))
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(view.lfsNotePath === "@REPO@", "lfs: Enter opens the note: " + view.lfsNotePath)
       view.moveRequested(0, 1)
       var trust = named(view, "githubTrustButton")
       check(trust && trust.hasCursor, "lfs: Down: Trust this repository")
       check(keysBorders(view) === '["githubTrustButton"]', "lfs: Down: the keys' border on Trust: " + keysBorders(view))
-      var saved = panel.bar.saved.length
       var identities = count("start identity")
-      view.activateRequested()
-      until(function() { return count("start identity") > identities && panel.bar.saved.length > saved }, "lfs: the trust is saved", function() {
-        var entry = panel.bar.saved[panel.bar.saved.length - 1]
-        var last = entry ? entry.settings.trustedRepositories : null
-        check(JSON.stringify(last) === JSON.stringify(trustRepo), "lfs: the repository is trusted with its identity: " + JSON.stringify(last))
+      view.activateRequested(Qt.NoModifier)
+      until(function() { return count("start identity") > identities && !service.localTrust.busy && service.trustedRepositories.length === 1 }, "lfs: the trust is saved", function() {
+        var last = service.trustedRepositories[0]
+        check(last.path === trustRepo[0].path && last.identity === trustRepo[0].identity,
+          "lfs: the repository is trusted with its identity: " + JSON.stringify(last))
         check(view.lfsNotePath === "", "lfs: the note closes")
         check(firstRow(view).hasCursor, "lfs: the cursor is back on the row")
         check(keysBorders(view) === '["row repo"]', "lfs: Enter on Trust: the keys' border back on the row: " + keysBorders(view))
         firstRow(view).hovered()
         check(keysBorders(view) === "[]", "lfs: the pointer on the row: no keys' border: " + keysBorders(view))
         panel.close()
-        panel.settings = settingsWith(trustRepo)
         until(function() { return !panel.opened && !service.busy && service.repos[0].trusted === true }, "lfs: the popup closes", next)
       })
     },
     // Untrusted again: the keys reach the footer's Refresh and the band's
     // Settings, then Trust, which a click trusts with the pointer's look.
     function(next) {
-      panel.settings = settingsWith([])
+      saveTrust([])
       panel.open()
       until(function() {
         return panel.popup.bodyItem !== null && !service.busy && service.repos.length === 1 && service.repos[0].trusted === false
@@ -630,20 +685,18 @@ ShellRoot {
       check(keysBorders(view) === '["settings"]', "lfs: Up: the keys' border on Settings: " + keysBorders(view))
       firstRow(view).hovered()
       view.moveRequested(0, 1)
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       view.moveRequested(0, 1)
       var trust = named(view, "githubTrustButton")
       check(trust && trust.hasCursor && keysBorders(view) === '["githubTrustButton"]',
         "lfs: the keys on Trust again: " + keysBorders(view))
-      var saved = panel.bar.saved.length
       var identities = count("start identity")
       if (trust)
         trust.clicked()
-      until(function() { return count("start identity") > identities && panel.bar.saved.length > saved }, "lfs: the clicked trust is saved", function() {
+      until(function() { return count("start identity") > identities && !service.localTrust.busy && service.trustedRepositories.length === 1 }, "lfs: the clicked trust is saved", function() {
         check(firstRow(view).hasCursor, "lfs: after the click the cursor is on the row")
         check(keysBorders(view) === "[]", "lfs: a click on Trust leaves no keys' border: " + keysBorders(view))
         panel.close()
-        panel.settings = settingsWith(trustRepo)
         until(function() { return !panel.opened && !service.busy && service.repos[0].trusted === true }, "lfs: the popup closes again", next)
       })
     }
@@ -678,7 +731,7 @@ ShellRoot {
               panel.prefs.moduleName = "foamy.github"
               panel.prefs.error = ""
               panel.close()
-              panel.settings = settingsWith(trustRepo)
+              panel.settings = settingsWith()
               until(function() { return !panel.opened && !service.busy }, "chooser: the popup closes", next)
             })
         })
@@ -826,7 +879,7 @@ ShellRoot {
   readonly property string noRepositories: "No repositories yet. Add a folder in Settings."
   readonly property var footerSteps: [
     function(next) {
-      panel.settings = settingsWith(trustRepo, [])
+      panel.settings = settingsWith([])
       panel.open()
       until(function() {
         return panel.popup.bodyItem !== null && !service.busy && service.scannedFolders === "[]" && service.status.repoCount === 0
@@ -857,7 +910,7 @@ ShellRoot {
           + " at " + (warning && palette.contrastRatio(warning.color, palette.background).toFixed(2)) + ":1")
         failing([], function() {
           panel.close()
-          panel.settings = settingsWith(trustRepo)
+          panel.settings = settingsWith()
           until(function() { return !panel.opened && !service.busy && service.repos.length === 1 }, "footer: the repository is back", next)
         })
       })
@@ -970,11 +1023,11 @@ ShellRoot {
   ]
 
   // resilience: setTrusted revocation vs in-flight identityCheck, queued
-  // trust grants, legacy trust migration rollback safety, failed helper
+  // trust grants, failed local trust write recovery, failed helper
   // spawns (onRunningChanged) and finite helper deadlines.
   readonly property var resilienceSteps: [
     function(next) {
-      panel.settings = settingsWith([])
+      saveTrust([])
       until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].trusted === false },
         "resilience: untrusted baseline", next)
     },
@@ -988,7 +1041,7 @@ ShellRoot {
           panel.setTrusted({ path: "@REPO@", identity: "1:2:3|1:2:3" }, false)
           block([])
           wait.waitFor(function() { return count("term identity") > 0 || count("end identity") > 0 }, 3000, function() {
-            var trustedNow = panel.prefs.effectiveSettings.trustedRepositories || []
+            var trustedNow = service.trustedRepositories
             check(trustedNow.length === 0 && panel.settingsError === "",
               "resilience: revoking cancels in-flight identityCheck without re-granting: " + JSON.stringify(trustedNow) + " " + panel.settingsError)
             next()
@@ -1001,43 +1054,40 @@ ShellRoot {
       var ends = count("end identity")
       panel.setTrusted({ path: "@REPO@", identity: "1:2:3|1:2:3" }, true)
       panel.setTrusted({ path: "/foamy-test/repo-b", identity: "1:2:3|1:2:3" }, true)
-      until(function() { return count("end identity") >= ends + 2 && !panel.prefs.busy },
+      until(function() { return count("end identity") >= ends + 2 && !service.localTrust.busy && service.trustedRepositories.length === 2 },
         "resilience: both queued identity checks finish", function() {
-          var trustedNow = panel.prefs.effectiveSettings.trustedRepositories || []
-          check(trustedNow.length === 2, "resilience: back-to-back setTrusted grants both repositories: " + JSON.stringify(trustedNow))
+          var trustedNow = service.trustedRepositories
+          check([trustRepo[0].path, "/foamy-test/repo-b"].every(function(path) {
+            return trustedNow.some(function(entry) { return entry.path === path && entry.identity === trustRepo[0].identity })
+          }), "resilience: back-to-back setTrusted grants both repositories: " + JSON.stringify(trustedNow))
           next()
         })
     },
     function(next) {
-      // migrateLegacyTrust keeps trustRepositoryConfig if saving trustedRepositories fails.
-      var many = []
-      for (var i = 0; i < 256; i++)
-        many.push({ path: "/r/" + i, identity: "1:2:3|1:2:3" })
-      var savedBefore = panel.bar.saved.length
-      panel.prefs.pending = ({})
-      panel.legacyMigrated = false
-      panel.settings = { repositoryFolders: [{ depth: 1, path: "/foamy-test" }], inotifyEnabled: false,
-                         refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true, trustedRepositories: many }
-      var statuses = count("end status")
-      service.refresh()
-      until(function() { return !service.busy && count("end status") > statuses && panel.prefs.error !== "" },
-        "resilience: overflowing legacy trust migration fails", function() {
-          var cleared = panel.bar.saved.slice(savedBefore).some(function(e) { return e.settings.trustRepositoryConfig === false })
-          check(!cleared && !panel.legacyMigrated,
-            "resilience: legacy trust switch is kept when trustedRepositories fails to save: " + cleared)
-          panel.prefs.error = ""
-          panel.settings = { repositoryFolders: [{ depth: 1, path: "/foamy-test" }], inotifyEnabled: false,
-                             refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true, trustedRepositories: [] }
-          service.refresh()
-          until(function() {
-            return panel.legacyMigrated && panel.bar.saved.length > savedBefore
-              && panel.bar.saved[panel.bar.saved.length - 1].settings.trustRepositoryConfig === false
-          }, "resilience: legacy trust switch clears once trustedRepositories succeeds", function() {
-            panel.settings = settingsWith(trustRepo)
-            until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].complete === true },
-              "resilience: back to normal trusted repo", next)
+      // A failed revocation must be visible, preserve the file, and allow a retry.
+      var before = service.localTrust.entries
+      var other = before.filter(function(entry) { return entry.path === "/foamy-test/repo-b" })[0]
+      failing(["trust-store"], function() {
+        panel.setTrusted(other, false)
+        until(function() { return !service.localTrust.busy && panel.pageError !== "" },
+          "resilience: the failed local trust write is reported", function() {
+            failing([], function() {
+              service.localTrust.reload()
+              until(function() { return service.localTrust.ready && !service.localTrust.busy && service.localTrust.error === "" },
+                "resilience: local trust can be read again", function() {
+                  check(service.trustedRepositories.length === 2 && before.every(function(want) {
+                    return service.trustedRepositories.some(function(e) { return e.path === want.path && e.identity === want.identity })
+                  }), "resilience: the failed write preserved both saved approvals")
+                  panel.setTrusted(other, false)
+                  until(function() {
+                    var entries = service.trustedRepositories
+                    return !service.localTrust.busy && !service.busy && panel.pageError === "" && entries.length === 1
+                      && entries[0].path === trustRepo[0].path && service.repos.length === 1 && service.repos[0].trusted
+                  }, "resilience: retry revokes only the requested repository", next)
+                })
+            })
           })
-        })
+      })
     },
     function(next) {
       // Failed-start settlement on identityCheck, folderPicker and Service helpers.
@@ -1240,14 +1290,18 @@ def lifecycle(host, label, steps, theme):
         # group. Its child holds the lock even if only the Git wrapper dies.
         (state / "repo/.git").mkdir(parents=True)
         (state / "bin").mkdir()
+        # The real Bubblewrap namespace can signal through this FIFO while
+        # keeping every regular fixture file read-only.
+        (state / "child.lock").touch()
+        os.mkfifo(state / "owned-child")
         git = state / "bin/git"
         git.write_text(
             "#!/bin/bash\n"
             '[ "$1" = --version ] && exit 0\n'
-            f'exec 8>"{state}/child.lock"\n'
+            f'exec 8<"{state}/child.lock"\n'
             "/usr/bin/flock 8\n"
             "/usr/bin/sleep 5 &\n"
-            f'echo "owned child $!" >> "{state}/calls.log"\n'
+            f'echo "owned child $!" > "{state}/owned-child"\n'
             "wait\n"
         )
         git.chmod(0o700)
@@ -1263,7 +1317,10 @@ def lifecycle(host, label, steps, theme):
         # NetworkManager only once, at start.
         run.start_buses()
         try:
-            with fake_nm.start(run.system_bus_address, state / "connectivity"):
+            with (
+                os.fdopen(os.open(state / "owned-child", os.O_RDWR), "rb"),
+                fake_nm.start(run.system_bus_address, state / "connectivity"),
+            ):
                 run.start()
                 run.wait(180)
         finally:

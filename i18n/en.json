@@ -178,15 +178,13 @@
   "Could not pin the repository's directories. Open it in lazygit.": "Could not pin the repository's directories. Open it in lazygit.",
   "Automatic fetch skipped: local origins need a trusted repository.": "Automatic fetch skipped: local origins need a trusted repository.",
   "Automatic fetch skipped: the repository borrows objects from another one (objects/info/alternates). Fetch it in lazygit.": "Automatic fetch skipped: the repository borrows objects from another one (objects/info/alternates). Fetch it in lazygit.",
+  "Automatic status needs bubblewrap or Landlock. Open this repository in lazygit.": "Automatic status needs bubblewrap or Landlock. Open this repository in lazygit.",
   "Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.": "Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.",
   "This repository uses Git LFS": "This repository uses Git LFS",
   "Automatic checks don't run a repository's own filters, so LFS files you edited may show as changed until Git refreshes.": "Automatic checks don't run a repository's own filters, so LFS files you edited may show as changed until Git refreshes.",
   "Trust this repository": "Trust this repository",
   "LFS": "LFS",
   "Git LFS, trusted": "Git LFS, trusted",
-  "Git LFS": "Git LFS",
-  "Turn on for repositories you trust. They then run their own Git LFS settings during automatic checks.": "Turn on for repositories you trust. They then run their own Git LFS settings during automatic checks.",
-  "Automatic checks run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches, so its counts are exact. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatic checks run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches, so its counts are exact. Trust applies to the repository at that exact path; moving or renaming it removes the trust.",
   "Use at most 256 trusted repositories.": "Use at most 256 trusted repositories.",
   "Trusted repositories must be absolute paths.": "Trusted repositories must be absolute paths.",
   "Trust isn't available for this repository's filesystem.": "Trust isn't available for this repository's filesystem.",
@@ -202,8 +200,54 @@
     "one": "Pulled %1 repository",
     "other": "Pulled %1 repositories"
   },
+  "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row.": {
+    "one": "Not pulled: %1. Pull all pulls only trusted repositories; pull it from its row.",
+    "other": "Not pulled: %1. Pull all pulls only trusted repositories; pull each from its row."
+  },
   "This plugin's helper isn't available for this CPU.": "This plugin's helper isn't available for this CPU.",
   "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json.": "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json.",
   "The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.": "The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.",
-  "The saved list in shell.json isn't valid, so it wasn't replaced.": "The saved list in shell.json isn't valid, so it wasn't replaced."
+  "The saved list in shell.json isn't valid, so it wasn't replaced.": "The saved list in shell.json isn't valid, so it wasn't replaced.",
+  "Pull all": "Pull all",
+  "%1 repositories aren't trusted yet": {
+    "one": "%1 repository isn't trusted yet",
+    "other": "%1 repositories aren't trusted yet"
+  },
+  "Trusting a repository lets its own Git settings run programs: hooks, filters, and credential and SSH commands. Pull all then pulls it as Git does in a terminal, and automatic checks and fetches use its settings too, in a sandbox that can only write to its Git folder. Trust stays with the repository at this path; you can remove it in Settings.": "Trusting a repository lets its own Git settings run programs: hooks, filters, and credential and SSH commands. Pull all then pulls it as Git does in a terminal, and automatic checks and fetches use its settings too, in a sandbox that can only write to its Git folder. Trust stays with the repository at this path; you can remove it in Settings.",
+  "Skip": "Skip",
+  "Trust and pull": "Trust and pull",
+  "%1 not trusted yet": {
+    "one": "%1 not trusted yet",
+    "other": "%1 not trusted yet"
+  },
+  "Trusted repositories": "Trusted repositories",
+  "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.": "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.",
+  "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.",
+  "%1 · not found": "%1 · not found",
+  "The repositories changed, so Pull all didn't start. Try Pull all again.": "The repositories changed, so Pull all didn't start. Try Pull all again.",
+  "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.": "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.",
+  "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.": "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.",
+  "Trust saved; Pull all didn't start. Try Pull all again.": "Trust saved; Pull all didn't start. Try Pull all again.",
+  "Closing now cancels Pull all, but the trust is still saved.": "Closing now cancels Pull all, but the trust is still saved.",
+  "Trust needs bubblewrap (bwrap) and a filesystem that records when a folder was created. Pull each of them from its row.": {
+    "one": "Trust needs bubblewrap (bwrap) and a filesystem that records when a folder was created. Pull it from its row.",
+    "other": "Trust needs bubblewrap (bwrap) and a filesystem that records when a folder was created. Pull each of them from its row."
+  },
+  "%1 repositories can't be trusted, so Pull all won't pull them": {
+    "one": "%1 repository can't be trusted, so Pull all won't pull it",
+    "other": "%1 repositories can't be trusted, so Pull all won't pull them"
+  },
+  "%1 repositories can't be trusted, so Pull all didn't pull them; pull each from its row.": {
+    "one": "%1 repository can't be trusted, so Pull all didn't pull it; pull it from its row.",
+    "other": "%1 repositories can't be trusted, so Pull all didn't pull them; pull each from its row."
+  },
+  "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.": "%1 was not pulled: Git would work in another folder than the one shown; pull it from its row.",
+  "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.": "%1 was not pulled: Pull all couldn't check which folder Git would work in; pull it from its row.",
+  "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.": "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again.",
+  "A trust change is in progress. Try again.": "A trust change is in progress. Try again.",
+  "Could not save local repository trust.": "Could not save local repository trust.",
+  "Could not load local repository trust. Check the state file and try again.": "Could not load local repository trust. Check the state file and try again.",
+  "Could not verify local repository approvals. Check that bubblewrap works and try again.": "Could not verify local repository approvals. Check that bubblewrap works and try again.",
+  "Could not check the saved repositories. Check folder access and try again.": "Could not check the saved repositories. Check folder access and try again.",
+  "The repository trust migration marker is damaged. Restore the marker from a local backup.": "The repository trust migration marker is damaged. Restore the marker from a local backup."
 }

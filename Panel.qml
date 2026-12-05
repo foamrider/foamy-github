@@ -6,6 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "kit"
 import "Model.js" as Model
+import "kit/FoamyNative.js" as FoamyNative
 
 // Foamy GitHub bar widget: one per bar (4.5 draws a bar per monitor). State
 // and Git helpers live in the Service singleton, once per shell; the
@@ -78,8 +79,12 @@ Panel {
     }
   }
 
-  onOpenedChanged: if (opened && !returningFromBrowser)
-    Service.popupOpened()
+  onOpenedChanged: {
+    if (opened && !returningFromBrowser)
+      Service.popupOpened()
+    else if (!opened)
+      cancelTrustPrompt()
+  }
 
   // Settings open from the cog, `s` or IPC (also on a closed popup) and reset
   // only when the popup closes; the folder browser round trip keeps them.
@@ -104,24 +109,14 @@ Panel {
     moduleName: root.moduleName
     fields: root.fields
     settings: root.settings
-    onSaved: function (key) {
-      if (key === "trustedRepositories" && root.legacyMigrating) {
-        root.legacyMigrating = false
-        root.legacyMigrated = true
-        prefs.save("trustRepositoryConfig", false)
-      }
-    }
-    onFailed: function (key) {
-      if (key === "trustedRepositories" && root.legacyMigrating)
-        root.legacyMigrating = false
-    }
   }
   // A list hand-edited into an invalid shape reads as empty, and FoamyPrefs
   // refuses to replace it (that would drop every entry): say so, and keep its
   // editor locked until shell.json is fixed.
   readonly property bool foldersLocked: prefs.storedProblem("repositoryFolders") !== ""
-  readonly property bool trustLocked: prefs.storedProblem("trustedRepositories") !== ""
-  readonly property string storedError: foldersLocked ? "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json." : trustLocked ? "The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json." : ""
+  readonly property bool trustLocked: !Service.localTrust.ready
+  readonly property string storedError: foldersLocked ? "The repository folders saved in shell.json aren't valid, so no folders are checked. Fix them in shell.json." : Service.localTrust.error
+  readonly property bool retryLocalTrust: trustLocked && !Service.localTrust.busy && !foldersLocked && settingsError === "" && prefs.error === "" && Service.localTrust.error !== "" && Service.localTrust.error !== FoamyNative.UNAVAILABLE_TEXT
   readonly property string pageError: settingsError !== "" ? settingsError : prefs.error !== "" ? FoamyI18n.t(prefs.error) : storedError !== "" ? FoamyI18n.t(storedError) : ""
 
   function save(key, value) {
@@ -138,10 +133,8 @@ Panel {
   function setTrusted(repo, trusted) {
     if (!repo || !repo.path || !repo.identity)
       return
-    if (trustLocked) {
-      settingsError = FoamyI18n.t("The trusted repositories saved in shell.json aren't valid, so no repository is trusted. Fix the list in shell.json.")
+    if (trustLocked)
       return
-    }
     var path = String(repo.path)
     var entry = {
       path: path,
@@ -159,7 +152,7 @@ Panel {
         identityCheck.repo = null
         identityCheck.running = false
       }
-      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), entry, false))
+      saveTrustEntry(entry, false)
       return
     }
     if (Service.helperUnavailable) {
@@ -196,7 +189,7 @@ Panel {
     identityCheck.activeGeneration = gen
     identityCheck.repo = next
     identityDeadline.restart()
-    identityCheck.command = identityCommandOverride.length > 0 ? identityCommandOverride : Service.helperCommand(["identity", next.path])
+    identityCheck.command = identityCommandOverride.length > 0 ? identityCommandOverride : Service.helperCommand(["identity"].concat(Model.repositoryArgs(next.path)))
     identityCheck.running = true
     if (!identityCheck.running && identityCheck.activeGeneration === gen)
       finishIdentityCheck(gen, -1, false)
@@ -215,7 +208,7 @@ Panel {
     if (Service.markUnavailable(exitCode))
       root.settingsError = FoamyI18n.t(Service.operationError)
     else if (!timedOut && exitCode === 0 && current !== "" && current === checked.identity)
-      prefs.save("trustedRepositories", Model.withTrust(Model.trustBase(prefs.effectiveSettings, prefs.waiting), checked, true))
+      root.saveTrustEntry(checked, true)
     else
       root.settingsError = FoamyI18n.t("Repository changed; refresh and try again.")
     if (!identityCheck.running)
@@ -258,40 +251,248 @@ Panel {
     }
   }
 
-  // One-time migration of the old global "Trust repository config" switch:
-  // after the first complete scan, the Git LFS repositories found then become
-  // trusted (the only place trust still shows), and the switch is cleared.
-  property bool legacyMigrated: false
-  property bool legacyMigrating: false
-  function migrateLegacyTrust() {
-    if (legacyMigrated || legacyMigrating || !member.isLeader || !Service.legacyTrustAll)
-      return
-    // Clearing the switch without the list saved would drop that trust.
-    if (trustLocked)
-      return
-    if (Service.lastChecked <= 0 || Service.status.ok === false || Service.refreshing)
-      return
-    var trusted = Model.trustedRepositories(prefs.effectiveSettings)
-    Service.repos.forEach(function (repo) {
-      if (repo && repo.usesLfs === true && repo.identity)
-        trusted = Model.withTrust(trusted, repo, true)
+  function saveTrustEntry(entry, trusted) {
+    Service.localTrust.edit(entry, trusted, function (ok, message) {
+      if (!ok && Service.localTrust.ready)
+        root.settingsError = FoamyI18n.t(message)
     })
-    legacyMigrating = true
-    if (!prefs.save("trustedRepositories", trusted))
-      legacyMigrating = false
+  }
+
+  // Pull all's trust prompt. Pull all pulls only repositories with a saved
+  // approval (path and identity; the helper enforces it), so when it would
+  // meet others it first names them and asks: Trust and pull (their trust is
+  // saved exactly as shown, then Pull all runs), Skip (Pull all runs and
+  // leaves them out) or Back/Esc/closing (nothing runs; a save already under
+  // way still ends, and the warning line says how: failed, or trust saved
+  // without a pull). It also names the repositories that can't be trusted
+  // (no identity), which Pull all leaves out either way.
+  // The prompt is bound to what it shows: when the repositories Pull all
+  // would pull change while it is open, it closes. An answer becomes a
+  // pending Pull all bound to the same repositories (path and identity) and
+  // folders; if they change before it starts, it doesn't start and says so.
+  // Trust and pull waits until its own save succeeded, then until the
+  // Service runs with that trust and has shown the status scanned with it.
+  // Without the approvals in the Service after reflectTimeoutMs it doesn't
+  // start (they would be left out) and says so; with them it stops waiting
+  // for the scan. Every Pull all waits until the Service is idle.
+  property var trustPrompt: null
+  property var trustPromptUnapprovable: []
+  property var trustPromptTargets: []
+  property string trustPromptFolders: ""
+  property string trustPromptError: ""
+  // The exact approvals and targets for the local write in progress.
+  property var trustSave: null
+  // { targets, leftOut, trust: entries or null, folders, timedOut }
+  property var pendingPullAll: null
+  readonly property bool trustPromptSaving: trustPrompt !== null && (trustSave !== null || pendingPullAll !== null)
+  readonly property string pullAllChangedText: "The repositories changed, so Pull all didn't start. Try Pull all again."
+  readonly property string trustSavedChangedText: "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again."
+  readonly property string trustSavedNoPullText: "Trust saved; Pull all didn't start. Try Pull all again."
+  function requestPullAll() {
+    // Not while an answer is still on its way (a pending Pull all, or a save
+    // of the trust after the prompt was closed).
+    if (Service.busy || !Service.active || Service.pullableRepos.length === 0 || trustPrompt !== null || pendingPullAll !== null || trustSave !== null)
+      return
+    var targets = Model.pullTargets(Service.pullableRepos)
+    var entries = Service.untrustedPullable
+    if (entries.length === 0) {
+      Service.pullAll(targets, [])
+      return
+    }
+    trustPromptError = ""
+    trustPromptTargets = targets
+    trustPromptFolders = Service.folderArguments
+    trustPromptUnapprovable = JSON.parse(JSON.stringify(Service.unapprovablePullable))
+    trustPrompt = JSON.parse(JSON.stringify(entries))
+  }
+  function closeTrustPrompt() {
+    trustPrompt = null
+    trustPromptTargets = []
+    trustPromptUnapprovable = []
+    trustPromptError = ""
+  }
+  // Back, Esc, closing the popup or opening Settings.
+  function cancelTrustPrompt() {
+    if (trustPrompt === null)
+      return
+    // The trust is saved already; only the pull is cancelled.
+    if (pendingPullAll !== null && pendingPullAll.trust !== null) {
+      trustPromptDeadline.stop()
+      pendingPullAll = null
+      Service.reportPullAllProblem(trustSavedNoPullText)
+    }
+    closeTrustPrompt()
+  }
+  function skipTrustPrompt() {
+    if (trustPrompt === null || trustPromptSaving)
+      return
+    pendingPullAll = {
+      targets: trustPromptTargets,
+      leftOut: trustPrompt,
+      trust: null,
+      folders: trustPromptFolders,
+      timedOut: false
+    }
+    closeTrustPrompt()
+    Qt.callLater(root.runPendingPullAll)
+  }
+  function acceptTrustPrompt() {
+    if (trustPrompt === null || trustPromptSaving)
+      return
+    if (trustLocked || Service.localTrust.busy) {
+      trustPromptError = FoamyI18n.t(Service.localTrust.error || "A trust change is in progress. Try again.")
+      return
+    }
+    var before = Service.trustedRepositories
+    var list = before
+    trustPrompt.forEach(function (entry) {
+      list = Model.withTrust(list, entry, true)
+    })
+    trustPromptError = ""
+    // Keep the targets even if the user closes the prompt during the write.
+    trustSave = {
+      entries: trustPrompt,
+      targets: trustPromptTargets,
+      folders: trustPromptFolders
+    }
+    Service.localTrust.save(before, list, function (ok, message) {
+      if (ok)
+        root.trustSaved(Service.trustedRepositories)
+      else
+        root.trustSaveFailed(message)
+    })
+  }
+  function trustSaveFailed(error) {
+    trustSave = null
+    // While it saved, the prompt stayed open through changes: offer the
+    // answer again only for what it still shows.
+    if (trustPrompt !== null && (Service.folderArguments !== trustPromptFolders || Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(trustPromptTargets) || Model.promptKey(Service.untrustedPullable) !== Model.promptKey(trustPrompt))) {
+      closeTrustPrompt()
+      Service.reportPullAllProblem(pullAllChangedText)
+      return
+    }
+    var label = error || "Couldn't save the setting."
+    if (trustPrompt !== null)
+      trustPromptError = FoamyI18n.t(label)
+    else
+      Service.reportPullAllProblem(label)
+  }
+  function trustSaved(value) {
+    var save = trustSave
+    trustSave = null
+    var kept = save.entries.every(function (entry) {
+      return Model.isTrusted(value, entry)
+    })
+    // Cancelled while the save ran: the trust is saved, nothing pulls.
+    if (trustPrompt === null) {
+      if (kept)
+        Service.reportPullAllProblem(trustSavedNoPullText)
+      return
+    }
+    // A later save of the list replaced the prompt's without its entries.
+    if (!kept) {
+      closeTrustPrompt()
+      Service.reportPullAllProblem(pullAllChangedText)
+      return
+    }
+    pendingPullAll = {
+      targets: save.targets,
+      leftOut: [],
+      trust: save.entries,
+      folders: save.folders,
+      timedOut: false
+    }
+    trustPromptDeadline.restart()
+    Qt.callLater(root.runPendingPullAll)
+  }
+  function runPendingPullAll() {
+    var pending = pendingPullAll
+    if (pending === null)
+      return
+    // After Trust and pull, the warning says the answer was saved.
+    var changedText = pending.trust !== null ? trustSavedChangedText : pullAllChangedText
+    if (Service.folderArguments !== pending.folders || Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(pending.targets)) {
+      finishPendingPullAll()
+      Service.reportPullAllProblem(changedText)
+      return
+    }
+    var trusted = Service.trustedRepositories
+    if (pending.trust !== null) {
+      // Without the approvals in the Service, the helper would leave out
+      // exactly the repositories just trusted.
+      if (!pending.trust.every(function (entry) {
+        return Model.isTrusted(trusted, entry)
+      })) {
+        if (pending.timedOut) {
+          finishPendingPullAll()
+          Service.reportPullAllProblem(trustSavedNoPullText)
+        }
+        return
+      }
+      // The status scanned with that trust: the watcher's restart leaves the
+      // Service idle for a moment before its scan starts.
+      if (!pending.timedOut && Service.statusTrust !== Service.trustArguments)
+        return
+    }
+    if (Service.busy)
+      return
+    finishPendingPullAll()
+    if (Service.pullAll(pending.targets, pending.leftOut) === "changed")
+      Service.reportPullAllProblem(changedText)
+  }
+  function finishPendingPullAll() {
+    var trusting = pendingPullAll !== null && pendingPullAll.trust !== null
+    trustPromptDeadline.stop()
+    pendingPullAll = null
+    if (trusting)
+      closeTrustPrompt()
+  }
+  Timer {
+    id: trustPromptDeadline
+    interval: Math.max(1, prefs.reflectTimeoutMs)
+    repeat: false
+    onTriggered: {
+      if (root.pendingPullAll === null)
+        return
+      root.pendingPullAll = Object.assign({}, root.pendingPullAll, {
+        timedOut: true
+      })
+      root.runPendingPullAll()
+    }
   }
   Connections {
     target: Service
-    // The watcher delivers status while `refreshing` is still true, so also
-    // retry when a refresh finishes (live monitoring and timed polling alike).
-    function onLastCheckedChanged() {
-      Qt.callLater(root.migrateLegacyTrust)
+    function onTrustArgumentsChanged() {
+      Qt.callLater(root.runPendingPullAll)
     }
-    function onRefreshingChanged() {
-      if (!Service.refreshing)
-        Qt.callLater(root.migrateLegacyTrust)
+    function onBusyChanged() {
+      Qt.callLater(root.runPendingPullAll)
+    }
+    function onStatusTrustChanged() {
+      Qt.callLater(root.runPendingPullAll)
+    }
+    // Other folders: the open prompt's repositories may no longer be found.
+    function onFolderArgumentsChanged() {
+      Qt.callLater(root.runPendingPullAll)
+      if (root.trustPrompt !== null && !root.trustPromptSaving && Service.folderArguments !== root.trustPromptFolders) {
+        root.cancelTrustPrompt()
+        Service.reportPullAllProblem(root.pullAllChangedText)
+      }
+    }
+    // A refresh or settings change while the prompt is open: what it asks
+    // about, or what Pull all would pull, may no longer be what it shows.
+    function onPullableReposChanged() {
+      Qt.callLater(root.runPendingPullAll)
+      if (root.trustPrompt !== null && !root.trustPromptSaving && Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(root.trustPromptTargets))
+        root.cancelTrustPrompt()
+    }
+    function onUntrustedPullableChanged() {
+      if (root.trustPrompt !== null && !root.trustPromptSaving && Model.promptKey(Service.untrustedPullable) !== Model.promptKey(root.trustPrompt))
+        root.cancelTrustPrompt()
     }
   }
+  onEditingSettingsChanged: if (editingSettings)
+    cancelTrustPrompt()
 
   function saveFolders(rows) {
     if (foldersLocked) {
@@ -478,16 +679,32 @@ Panel {
     body: Component {
       GithubView {
         service: Service
+        trustedList: Service.trustedRepositories
         settings: prefs.effectiveSettings
         queue: prefs
         opened: root.opened
         editingSettings: root.editingSettings
         saving: prefs.busy
         settingsError: root.pageError
-        retryable: root.settingsError === "" && prefs.canRetry
+        retryable: root.retryLocalTrust || (root.settingsError === "" && prefs.canRetry)
         browsing: root.folderPickActive || folderPicker.running
         foldersLocked: root.foldersLocked
         trustLocked: root.trustLocked
+        trustPrompt: root.trustPrompt
+        trustPromptUnapprovable: root.trustPromptUnapprovable
+        allRepositories: Service.repos
+        untrustedPullable: Service.untrustedPullable
+        trustPromptSaving: root.trustPromptSaving
+        trustPromptError: root.trustPromptError
+        onPullAllRequested: root.requestPullAll()
+        onTrustPromptAnswered: function (answer) {
+          if (answer === "trust")
+            root.acceptTrustPrompt()
+          else if (answer === "skip")
+            root.skipTrustPrompt()
+          else
+            root.cancelTrustPrompt()
+        }
         onCloseRequestedByView: root.close()
         onSettingsErrorReported: function (message) {
           root.settingsError = message
@@ -506,7 +723,12 @@ Panel {
         onBrowseRequested: function (index) {
           root.browseFolder(index)
         }
-        onRetryRequested: prefs.retry()
+        onRetryRequested: {
+          if (root.retryLocalTrust)
+            Service.localTrust.reload()
+          else
+            prefs.retry()
+        }
         onSwitchPanelRequested: function (direction) {
           root.switchPanel(direction)
         }

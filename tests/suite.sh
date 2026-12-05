@@ -26,6 +26,26 @@ run() {
 }
 skip() { echo "SKIP $*"; }
 
+# Ubuntu 24.04 ships the user-namespace policy for /usr/bin/bwrap as an extra
+# AppArmor profile. Provision it only on the disposable hosted runner.
+if ((ci)) && [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+  probe=(/usr/bin/bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc -- /usr/bin/true)
+  if ! "${probe[@]}"; then
+    sudo -n apt-get update || exit 1
+    sudo -n apt-get install -y --no-install-recommends bubblewrap || exit 1
+    if ! "${probe[@]}"; then
+      (
+        profile_dir=$(mktemp -d "${RUNNER_TEMP:?}/bwrap-profile.XXXXXXXX") || exit 1
+        cd "$profile_dir" || exit 1
+        apt-get download apparmor-profiles || exit 1
+        dpkg-deb --extract ./apparmor-profiles_*.deb . || exit 1
+        sudo -n apparmor_parser --add ./usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      ) || exit 1
+      "${probe[@]}" || exit 1
+    fi
+  fi
+fi
+
 run node --test tests/model.test.js tests/preferences.test.js
 run python3 -I -m unittest discover -s tests -p 'test_*.py'
 
@@ -48,7 +68,7 @@ fi
 if ((ci || fast)); then
   skip "tests/runtime-*.py and the kit's i18n_runtime.py: offscreen Quickshell"
 else
-  for test in panel pullall watcher lifecycle stored; do
+  for test in panel pullall trustprompt watcher lifecycle stored; do
     run python3 "tests/runtime-$test.py"
   done
   if [[ -n ${FOAMY_KIT:-} ]]; then

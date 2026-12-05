@@ -83,6 +83,27 @@ pub fn bwrap() -> Option<&'static Bwrap> {
         .as_ref()
 }
 
+static PULL_BWRAP: OnceLock<Option<Bwrap>> = OnceLock::new();
+
+/// The namespace of a Pull all step's `git pull` in a trusted repository:
+/// the host as it is (writable, devices included, as in a terminal), with
+/// the pinned directories bound over their paths, so the pull reaches
+/// exactly the checkout that was checked and nothing swapped in by name.
+fn pull_bwrap() -> Option<&'static Bwrap> {
+    PULL_BWRAP
+        .get_or_init(|| {
+            Bwrap::find()
+                .map(|bwrap| bwrap.arg("--dev-bind").arg("/").arg("/").die_with_parent())
+                .filter(Bwrap::works)
+        })
+        .as_ref()
+}
+
+/// Whether a trusted pull's namespace can be set up here.
+pub fn pull_sandbox_works() -> bool {
+    pull_bwrap().is_some()
+}
+
 /// Git restricted to executing itself (Landlock).
 pub struct Sandbox {
     pub git: PathBuf,
@@ -255,7 +276,7 @@ fn make_temp_dir(directory: &[u8], prefix: &str) -> Result<Vec<u8>> {
 // ---- identities ----------------------------------------------------------------------
 
 /// The inode's birth time in ns (statx), or 0 where the filesystem has none.
-fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> i128 {
+fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> Result<i128> {
     let result = match fd {
         Some(fd) => rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME),
         None => rustix::fs::statx(
@@ -267,27 +288,25 @@ fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> i128 {
     };
     match result {
         Ok(stat) if stat.stx_mask & StatxFlags::BTIME.bits() != 0 => {
-            stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128
+            Ok(stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128)
         }
-        _ => 0,
+        Ok(_) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(0),
+        Err(errno) => Err(errno.into()),
     }
 }
 
 /// `dev:inode:birth time` of a directory (an open fd, or a path without
 /// following a final symlink); "" without a birth time (fail closed).
-fn directory_identity(fd: Option<&OwnedFd>, path: &[u8]) -> String {
+fn directory_identity(fd: Option<&OwnedFd>, path: &[u8]) -> Result<String> {
     let stat = match fd {
         Some(fd) => rustix::fs::fstat(fd),
         None => rustix::fs::lstat(paths::os(path)),
-    };
-    let Ok(stat) = stat else {
-        return String::new();
-    };
-    let born = birth_time(fd, path);
+    }?;
+    let born = birth_time(fd, path)?;
     if born > 0 {
-        format!("{}:{}:{}", stat.st_dev, stat.st_ino, born)
+        Ok(format!("{}:{}:{}", stat.st_dev, stat.st_ino, born))
     } else {
-        String::new()
+        Ok(String::new())
     }
 }
 
@@ -366,8 +385,12 @@ pub fn repository_identity(repo: &[u8]) -> String {
     if directories.is_empty() {
         return String::new();
     }
-    let mut parts = vec![directory_identity(None, repo)];
-    parts.extend(directories.iter().map(|dir| directory_identity(None, dir)));
+    let mut parts = vec![directory_identity(None, repo).unwrap_or_default()];
+    parts.extend(
+        directories
+            .iter()
+            .map(|dir| directory_identity(None, dir).unwrap_or_default()),
+    );
     combined_identity(parts)
 }
 
@@ -381,6 +404,9 @@ pub struct Pin {
     /// Whether the Git and common directories are bound writable (fetch and
     /// trusted checks) or read-only (untrusted status, watch and identity).
     writable_git: bool,
+    /// A trusted pull ([`Pin::for_pull`]): the worktree bound writable too,
+    /// in the writable host namespace.
+    pull: bool,
     pub identity: String,
     /// Frozen file contents and mount destinations, after the directory binds.
     extra: Vec<(Arc<[u8]>, Vec<u8>)>,
@@ -397,6 +423,18 @@ fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
         None => rustix::fs::open(paths::os(path), flags, Mode::empty()),
     };
     result.at(path)
+}
+
+/// Bubblewrap 0.9 cannot set up a bind destination below an absolute symlink.
+fn metadata_directory(base: &[u8], pointer: &[u8]) -> Result<(OwnedFd, Vec<u8>)> {
+    let path = paths::normpath(&paths::join(base, pointer));
+    // Keep the leaf for the no-follow open; use the same physical parent for
+    // that open, the fd mount destination, and Git's environment.
+    let parent = paths::parent(&path);
+    let parent = std::fs::canonicalize(paths::os(&parent)).at(&parent)?;
+    let path = paths::join(&parent.into_os_string().into_vec(), &paths::name(&path));
+    let fd = open_directory_at(None, &path)?;
+    Ok((fd, path))
 }
 
 /// A small regular file inside an open directory, never following a link;
@@ -455,11 +493,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
                     "Could not find the repository's Git directory. Open it in lazygit.",
                 ));
             };
-            let git_path = paths::normalize(&paths::normpath(&paths::join(
-                repo,
-                &pystr::strip_bytes(rest),
-            )));
-            let fd = open_directory_at(None, &git_path)?;
+            let (fd, git_path) = metadata_directory(repo, &pystr::strip_bytes(rest))?;
             extra.push((Arc::from(pointer), paths::join(repo, b".git")));
             (fd, git_path)
         }
@@ -469,19 +503,16 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     opened.push((git_dir.clone(), git_path.clone()));
     let mut common_path = git_path.clone();
     if let Some(commondir) = read_at(&git_dir, b"commondir", crate::git::MAX_METADATA_BYTES)? {
-        common_path = paths::normalize(&paths::normpath(&paths::join(
-            &git_path,
-            pystr::strip_ascii(&commondir),
-        )));
-        let common = Arc::new(open_directory_at(None, &common_path)?);
-        opened.push((common, common_path.clone()));
+        let (common, path) = metadata_directory(&git_path, pystr::strip_ascii(&commondir))?;
+        common_path = path;
+        opened.push((Arc::new(common), common_path.clone()));
         extra.push((Arc::from(commondir), paths::join(&git_path, b"commondir")));
     }
     let identity = combined_identity(
         opened
             .iter()
-            .map(|(fd, _)| directory_identity(Some(fd), b""))
-            .collect(),
+            .map(|(fd, path)| directory_identity(Some(fd), path))
+            .collect::<Result<Vec<_>>>()?,
     );
     let env = vec![
         ("GIT_DIR", git_path),
@@ -491,6 +522,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     Ok(Some(Pin {
         binds: opened,
         writable_git,
+        pull: false,
         identity,
         extra,
         env,
@@ -563,7 +595,8 @@ impl Pin {
     /// Directory binds, ancestors first (a later bind of a parent would hide
     /// an earlier child, e.g. <common>/worktrees/<name> below <common>). The
     /// worktree is always bound read-only; the Git and common directories are
-    /// writable only when `writable_git` is set.
+    /// writable only when `writable_git` is set. A pull's pin binds all of
+    /// them writable.
     pub fn mounts(&self) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
         mounts(
             &self
@@ -572,13 +605,15 @@ impl Pin {
                 .map(|(fd, path)| (fd.as_raw_fd(), path.clone()))
                 .collect::<Vec<_>>(),
             self.writable_git,
+            self.pull,
         )
     }
 
     /// `bwrap <namespace> <ssh copy> <binds> <files> --`.
     pub fn prefix(&self, data_files: &mut Vec<File>) -> Result<Vec<OsString>> {
         self.verify_absent()?;
-        let bwrap = bwrap().ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
+        let bwrap = if self.pull { pull_bwrap() } else { bwrap() };
+        let bwrap = bwrap.ok_or_else(|| Error::inspection("Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."))?;
         let mut argv = bwrap.argv::<[&str; 0], &str>([]);
         argv.extend(ssh_config_mounts()?);
         for (option, fd, path) in self.mounts()? {
@@ -602,8 +637,35 @@ impl Pin {
             ]);
             data_files.push(file);
         }
+        if let Some(dir) = self.chdir() {
+            argv.push("--chdir".into());
+            argv.push(OsString::from_vec(dir.to_vec()));
+        }
         argv.push("--".into());
         Ok(argv)
+    }
+
+    /// For a pull in a repository whose Git directory is a plain `.git`
+    /// inside the worktree: the worktree path bubblewrap changes into, right
+    /// after binding the pinned directories there. Git then finds `.git`
+    /// from its current directory, the pinned worktree, with no `-C`,
+    /// `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` naming the path, so a
+    /// rename of the checkout during the pull doesn't redirect it. Linked
+    /// worktrees and separate Git directories keep the names (`None`).
+    pub fn chdir(&self) -> Option<&[u8]> {
+        let plain = self.binds.len() == 2
+            && self.extra.is_empty()
+            && self.binds[1].1 == paths::join(&self.binds[0].1, b".git");
+        (self.pull && plain).then_some(self.binds[0].1.as_slice())
+    }
+
+    /// The worktree and Git directory a pull in this pin must work in, as
+    /// Git names them (symlinks resolved; bubblewrap binds through them).
+    pub fn work_paths(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            paths::realpath(&self.binds[0].1),
+            paths::realpath(&self.binds[1].1),
+        )
     }
 
     pub fn fds(&self) -> Vec<RawFd> {
@@ -624,6 +686,17 @@ impl Pin {
     pub fn read_only(&self) -> Pin {
         Pin {
             writable_git: false,
+            pull: false,
+            ..self.clone()
+        }
+    }
+
+    /// A view of this pin for `git pull` in a trusted repository: the same
+    /// opened directories, all writable, in the writable host namespace.
+    pub fn for_pull(&self) -> Pin {
+        Pin {
+            writable_git: true,
+            pull: true,
             ..self.clone()
         }
     }
@@ -632,13 +705,14 @@ impl Pin {
 fn mounts(
     binds: &[(RawFd, Vec<u8>)],
     writable_git: bool,
+    writable_worktree: bool,
 ) -> Result<Vec<(&'static str, RawFd, Vec<u8>)>> {
     let mut entries: Vec<(&'static str, RawFd, Vec<u8>)> = binds
         .iter()
         .enumerate()
         .map(|(index, (fd, path))| {
             (
-                if index == 0 || !writable_git {
+                if (index == 0 && !writable_worktree) || (index > 0 && !writable_git) {
                     "--ro-bind-fd"
                 } else {
                     "--bind-fd"
@@ -685,7 +759,7 @@ mod tests {
             (11, b"/r/main/.git/worktrees/wt".to_vec()),
             (12, b"/r/main/.git".to_vec()),
         ];
-        let entries = mounts(&binds, true).unwrap();
+        let entries = mounts(&binds, true, false).unwrap();
         let order: Vec<&[u8]> = entries.iter().map(|entry| entry.2.as_slice()).collect();
         assert_eq!(
             order,
@@ -694,10 +768,15 @@ mod tests {
         assert_eq!(entries[0].0, "--ro-bind-fd");
         assert_eq!(entries[1].0, "--bind-fd");
         assert_eq!(entries[2].0, "--bind-fd");
-        let ro_entries = mounts(&binds, false).unwrap();
+        let ro_entries = mounts(&binds, false, false).unwrap();
         assert!(
             ro_entries.iter().all(|entry| entry.0 == "--ro-bind-fd"),
             "read-only pins must mount worktree, commondir and gitdir with --ro-bind-fd"
+        );
+        let pull_entries = mounts(&binds, true, true).unwrap();
+        assert!(
+            pull_entries.iter().all(|entry| entry.0 == "--bind-fd"),
+            "a pull's pin must mount the worktree and its Git directories writable"
         );
     }
 

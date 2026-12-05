@@ -99,6 +99,25 @@ test('Git\'s own text in a kept push or pull failure shows as it is, "{length}" 
   assert.equal(Model.messageText([failure], nb, nbv), diagnostic)
 })
 
+test('Pull all names the repositories it left out in one text, before its failures', () => {
+  const failure = Model.actionMessage({ok: false, operation: 'pull', message: 'fatal: no remote'}, 'Repository action failed')
+  const en = (label, values) => I18n.text(label, 'en', values)
+  const enp = (label, count, values) => I18n.plural(label, count, 'en', values)
+  const nbp = (label, count, values) => I18n.plural(label, count, 'nb', values)
+  const shown = (skipped, failures, tr, tn) => Model.messageText(Model.pullAllErrors(skipped, failures), tr, tn)
+  assert.equal(shown(['alpha'], [], en, enp),
+    'Not pulled: alpha. Pull all pulls only trusted repositories; pull it from its row.')
+  assert.equal(shown(['alpha', 'beta'], [failure], en, enp),
+    'Not pulled: alpha, beta. Pull all pulls only trusted repositories; pull each from its row. · fatal: no remote')
+  assert.equal(shown(['alpha', 'beta'], [], nb, nbp),
+    'Ikke hentet: alpha, beta. «Hent alle» henter bare klarerte prosjekter; hent hvert av dem fra raden sin.')
+  assert.deepEqual(Model.pullAllErrors([], [failure]), [failure])
+  // Those that can't be trusted, by count.
+  const counted = (n, tr, tn) => Model.messageText(Model.pullAllErrors([], [], n), tr, tn)
+  assert.equal(counted(1, en, enp), "1 repository can't be trusted, so Pull all didn't pull it; pull it from its row.")
+  assert.equal(counted(4, nb, nbp), '4 prosjekter kan ikke klareres, så «Hent alle» hentet dem ikke; hent hvert av dem fra raden sin.')
+})
+
 test('every catalog plural has one and other forms, and Norwegian covers every English key', () => {
   const tokens = text => [...text.matchAll(/%[1-9][0-9]*|\{\w+\}/g)].map(m => m[0]).sort()
   const forms = value => typeof value === 'object' ? Object.values(value) : [value]
@@ -150,7 +169,7 @@ test('the schema mirrors the manifest schema and defaults', () => {
 test('the service reads settings through the schema: an invalid value is the default, 0 turns refresh off', () => {
   const read = settings => plain(Prefs.values(fields, settings))
   assert.deepEqual(read({}), {inotifyEnabled:true, refreshIntervalSec:30, fetchIntervalSec:900,
-    trustRepositoryConfig:false, trustedRepositories:[], repositoryFolders:[]})
+    repositoryFolders:[]})
   assert.equal(read({refreshIntervalSec:0}).refreshIntervalSec, 0)
   assert.equal(read({refreshIntervalSec:5}).refreshIntervalSec, 5)
   assert.equal(read({refreshIntervalSec:3600}).refreshIntervalSec, 3600)
@@ -159,18 +178,13 @@ test('the service reads settings through the schema: an invalid value is the def
   for (const value of [0, 299, 86401, '900']) assert.equal(read({fetchIntervalSec:value}).fetchIntervalSec, 900, String(value))
   assert.equal(read({inotifyEnabled:false}).inotifyEnabled, false)
   assert.equal(read({inotifyEnabled:'false'}).inotifyEnabled, true)
-  assert.equal(read({trustRepositoryConfig:true}).trustRepositoryConfig, true)
-  assert.equal(read({trustRepositoryConfig:'true'}).trustRepositoryConfig, false)
 })
 
-test('repository folders and trusted repositories reach the helpers only when valid', () => {
+test('repository folders reach the helpers only when valid', () => {
   const read = (key, value) => plain(Prefs.value(fields, {[key]: value}, key))
   const folders = [{path:'~/GitHub', depth:3}, '/srv/legacy']
   assert.deepEqual(read('repositoryFolders', folders), folders)
   for (const value of [[{path:'relative', depth:2}], [{path:'/tmp', depth:6}], Array(33).fill('/tmp'), '~/GitHub', {}])
     assert.deepEqual(read('repositoryFolders', value), [], JSON.stringify(value))
-  const trusted = [{path:'/r/a', identity:'1:1:1|2:2:2'}]
-  assert.deepEqual(read('trustedRepositories', trusted), trusted)
-  for (const value of [['/r/a'], [{path:'r/a', identity:'1:1:1'}], [{path:'/r/a', identity:''}], 'x'])
-    assert.deepEqual(read('trustedRepositories', value), [], JSON.stringify(value))
+
 })

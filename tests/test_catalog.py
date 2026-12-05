@@ -91,6 +91,64 @@ class RowErrorMessagesTest(HelperTest):
         ),
     }
 
+    def test_unprotected_status_stops_before_reading_git_config(self):
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        # Both commands exist. The namespace probe fails and Landlock cannot
+        # run a script whose interpreter is outside its allowlist.
+        self.fake("bwrap", "exit 1")
+        calls = self.root / "checkout-calls"
+        self.fake("git", f'[ "$1" = --version ] || echo called >> "{calls}"')
+        for trust_all in (False, True):
+            with self.subTest(trust_all=trust_all):
+                row = self.row(repo, trust_all=trust_all)
+                self.assertFalse(calls.exists(), "a checkout command reached Git")
+                self.assertFalse(row["complete"])
+                self.assertFalse(row["trusted"])
+                self.assertIsNone(row["dirty"])
+                self.assertTrue(row["affected"])
+                self.assertIn("bubblewrap", row["error"])
+                self.assertIn("Landlock", row["error"])
+                assert_cataloged(self, row["error"])
+        watch = self.watch([{"path": str(repo), "depth": 0}])
+        try:
+            self.assertEqual(watch.line(5)["repos"][0]["error"], row["error"])
+            self.assertFalse(calls.exists(), "the watch plan reached Git")
+        finally:
+            watch.close()
+
+    def test_unpinned_status_with_landlock(self):
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        self.unpinned_git_fixture(
+            'if [[ " $* " == *" status "* ]]; then\n'
+            "  /usr/bin/true 2>/dev/null; [[ $? == 126 ]] || exit 1\n"
+            '  printf "?? change\\0"\nfi'
+        )
+        row = self.row(repo)
+        self.assertTrue(row["complete"], row["error"])
+        self.assertEqual(row["dirtyCount"], 1)
+
+    @needs_bwrap
+    def test_pinned_status_without_landlock(self):
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        self.fake(
+            "git",
+            "import os, sys\nfrom pathlib import Path\n"
+            'if "status" in sys.argv:\n'
+            '    git_dir = Path(os.environ["GIT_DIR"])\n'
+            "    assert os.statvfs(git_dir).f_flag & os.ST_RDONLY\n"
+            '    assert not (git_dir / "config").read_bytes().strip()\n'
+            '    os.write(1, b"?? change\\0")',
+            interpreter="/usr/bin/python3 -I",
+        )
+        # The fake config listing is empty. Only the mounted snapshot is empty.
+        (repo / ".git/config").write_text("[core]\n    filemode = true\n")
+        row = self.row(repo)
+        self.assertTrue(row["complete"], row["error"])
+        self.assertEqual(row["dirtyCount"], 1)
+
     def test_fixed_reasons(self):
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
