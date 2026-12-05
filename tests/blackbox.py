@@ -21,7 +21,7 @@ Three tools change what the helper finds, without reaching into it:
   bubblewrap, so the helper can't pin repositories.
 - `git_wrapper()`: a `git` script in front of the real Git. The helper's
   Landlock probe then finds a script, which can't run under an exec-only
-  restriction, so it runs Git unrestricted, as where Landlock is missing.
+  restriction, so automatic status needs a working bubblewrap.
   The wrapper can also drop environment variables or command-scope config
   before it runs the real Git.
 - `GitHook`: the helper's global Git config includes a FIFO, so every Git
@@ -376,6 +376,22 @@ class HelperTest(unittest.TestCase):
 
     def without_bwrap(self):
         self.env["PATH"] = self.env["PATH"].replace(SYSTEM_PATH, str(farm_without("bwrap")))
+
+    def unpinned_git_fixture(self, body):
+        """Run a Bash built-in fixture as the allowed ELF in the Landlock-only path."""
+        if not LANDLOCK:
+            self.skipTest("unpinned Git commands require Landlock")
+        self.without_bwrap()
+        directory = self.root / "landlock-git"
+        directory.mkdir()
+        # A distinct inode keeps the host /bin/sh outside the allowlist even
+        # where it links to bash. The production probe runs this ELF with --version.
+        shutil.copy("/usr/bin/bash", directory / "git")
+        fixture = directory / "fixture.bash"
+        fixture.write_text(body + "\nexit 0\n")
+        # Bash can select its remote-shell startup file at the top shell level.
+        self.env.update(BASH_ENV=str(fixture), SHLVL="1")
+        self.prepend_path(directory)
 
     def git_wrapper(self, drop_env=(), drop_config=()):
         """A `git` in front of the real one (Landlock can't apply to a script)."""

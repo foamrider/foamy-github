@@ -506,7 +506,7 @@ impl Row {
 /// through the pin, and run every command in the read-only namespace with
 /// a frozen minimal config, so a mid-check edit to the repository's config
 /// is invisible to Git (Landlock stays on as a second layer). Without it:
-/// the snapshot overrides and Landlock alone (README: residual race).
+/// require Landlock before reading even the config snapshot.
 pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
     let pin = match pin::pin_readonly(repo) {
         Ok(pin) => pin,
@@ -517,6 +517,11 @@ pub fn untrusted_status_policy(repo: &[u8]) -> Result<Policy> {
         }
     };
     let Some(pin) = pin else {
+        if pin::exec_only().is_none() {
+            return Err(Error::inspection(
+                "Automatic status needs bubblewrap or Landlock. Open this repository in lazygit.",
+            ));
+        }
         return config::repository_policy(repo, None);
     };
     let pin = Arc::new(pin);

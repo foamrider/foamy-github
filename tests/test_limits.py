@@ -126,11 +126,12 @@ class GitLimitsTest(HelperTest):
         self.assertTrue((self.repo / ".git/finished").exists())
 
     def test_deadline_kills_helper_descendants_holding_pipes(self):
-        self.without_bwrap()  # the descendant's PID is the host's
         pidfile = self.root / "descendant.pid"
-        self.script(
-            f"if name == 'symbolic-ref':\n  if os.fork() == 0:\n    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
-            "    time.sleep(60)\n  sys.exit(0)"
+        fifo = self.root / "wait"
+        os.mkfifo(fifo)
+        self.unpinned_git_fixture(
+            'if [[ " $* " == *" symbolic-ref "* ]]; then\n'
+            f'  (echo "$BASHPID" > "{pidfile}"; read -r -t 60 <> "{fifo}") &\nfi'
         )
         started = time.monotonic()
         row, _ = self.run_status()
@@ -154,8 +155,11 @@ class GitLimitsTest(HelperTest):
         # Its output has ended, so the helper waits for its exit, until the
         # deadline. Without bubblewrap: in the namespace bwrap holds the
         # pipes open, and the wait for output times out as above.
-        self.without_bwrap()
-        self.script("if name == 'symbolic-ref':\n  os.close(1)\n  os.close(2)\n  time.sleep(60)")
+        fifo = self.root / "wait"
+        os.mkfifo(fifo)
+        self.unpinned_git_fixture(
+            f'if [[ " $* " == *" symbolic-ref "* ]]; then exec 1>&- 2>&-; read -r -t 60 <> "{fifo}"; fi'
+        )
         started = time.monotonic()
         row, _ = self.run_status()
         self.assertLess(time.monotonic() - started, 30)
@@ -188,9 +192,9 @@ class GitLimitsTest(HelperTest):
         self.assertTrue(marker.exists())
 
     def test_failure_is_unknown_and_blocks_all_mutating_actions(self):
-        self.without_bwrap()
-        self.script(
-            "if name not in ('config', '--version'):\n  os.write(2, b'fatal: fixture failure\\n')\n  sys.exit(128)"
+        self.unpinned_git_fixture(
+            f'echo "$*" >> "{self.root}/argv.log"\n'
+            'if [[ " $* " != *" config "* ]]; then echo "fatal: fixture failure" >&2; exit 128; fi'
         )
         row, _ = self.run_status()
         self.assertFalse(row["complete"])
@@ -202,7 +206,7 @@ class GitLimitsTest(HelperTest):
             self.assertEqual(code, 1)
             self.assertFalse(result["ok"])
             self.assertIn("fixture failure", result["message"])
-        calls = [line.split()[0] for line in (self.root / "argv.log").read_text().splitlines() if line]
+        calls = (self.root / "argv.log").read_text().split()
         self.assertNotIn("push", calls)
         self.assertNotIn("pull", calls)
 

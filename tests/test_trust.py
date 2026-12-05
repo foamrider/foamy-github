@@ -270,11 +270,8 @@ class TrustModelTest(Case):
         self.repo_git("config", "protocol.ext.allow", "always")
         tree = self.repo_git("rev-parse", "HEAD^{tree}").strip()
         (self.path / ".git/objects" / tree[:2] / tree[2:]).unlink()
-        # The variants run Git through a wrapper (so without the exec
-        # restriction) and without bubblewrap (so on the repository's own
-        # config): older Git ignores GIT_NO_LAZY_FETCH, so only the transport
-        # overrides stop it; with GIT_NO_LAZY_FETCH alone the transports stay
-        # as the repository says.
+        # The wrapped variants use the pinned namespace with one of the
+        # transport safeguards removed from the Git fixture.
         for name, wrapper in (
             ("full", None),
             ("older Git", {"drop_env": ["GIT_NO_LAZY_FETCH"]}),
@@ -287,7 +284,6 @@ class TrustModelTest(Case):
                     fake.unlink()
                 if wrapper:
                     self.git_wrapper(**wrapper)
-                    self.without_bwrap()
                 self.status_row()
                 self.watch_plan()
                 self.assertNotRun()
@@ -308,13 +304,12 @@ class TrustModelTest(Case):
         (self.path / ".gitattributes").write_text("*.txt filter=a=b\n")
         self.repo_git("config", "filter.a=b.clean", str(self.script("clean", "cat")))
         self.dirty_tracked_file()
-        for sandbox in (True, False):  # every layer, then the per-name overrides alone
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
                     self.without_bwrap()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_filter_name_empty_is_neutralised(self):
@@ -323,13 +318,12 @@ class TrustModelTest(Case):
         self.repo_git("config", "filter..clean", f"{self.script('clean')} %f; cat")
         self.repo_git("config", "filter..required", "true")
         self.dirty_tracked_file()
-        for sandbox in (True, False):  # every layer, then the per-name overrides alone
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
                     self.without_bwrap()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_filter_name_with_invalid_utf8_bytes_is_neutralised(self):
@@ -340,14 +334,13 @@ class TrustModelTest(Case):
         self.repo_git(b"config", b"filter.x\xff.clean", os.fsencode(f"{self.script('clean')} %f; cat"))
         self.repo_git(b"config", b"filter.x\xff.required", b"true")
         self.dirty_tracked_file()
-        for sandbox in (True, False):
-            with self.subTest(sandbox=sandbox):
-                if not sandbox:
-                    self.git_wrapper()
-                    self.without_bwrap()  # the per-name overrides alone
+        for namespace in (True, False):
+            with self.subTest(namespace=namespace):
+                if not namespace:
+                    self.without_bwrap()
                 row = self.status_row()
                 self.assertFalse(row["trusted"])
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], (namespace and BWRAP) or LANDLOCK, row["error"])
                 self.assertNotRun()
 
     def test_non_utf8_branch_and_upstream_round_trip(self):
@@ -457,7 +450,7 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
                 if not exec_restricted:
                     self.git_wrapper()
                 row = self.status_row()
-                self.assertTrue(row["complete"], row["error"])
+                self.assertEqual(row["complete"], BWRAP or (exec_restricted and LANDLOCK), row["error"])
                 self.assertNotRun()
 
     @unittest.skipUnless(shutil.which("git-lfs"), "git-lfs is not installed")
@@ -503,15 +496,6 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
         self.assertTrue(row["complete"], row["error"])  # the failed filter passes content through
         self.assertEqual(row["dirtyCount"], 2)
         self.assertNotRun()
-        # Without the namespace overlay and the exec restriction (no bubblewrap,
-        # no Landlock) this race is real: the README documents it as the
-        # residual risk of that fallback.
-        self.repo_git("config", "--unset", "include.path")
-        self.without_bwrap()
-        self.git_wrapper()
-        self.on_git(lambda: self.repo_git("config", "include.path", str(included)), after=self.SNAPSHOT)
-        self.status_row()
-        self.assertTrue(self.marker.exists(), "control: the race fires without the sandbox")
 
     def test_sandbox_blocks_every_program_and_required_filters_fail_closed(self):
         (self.path / ".gitattributes").write_text("*.txt filter=race\n")
@@ -609,7 +593,7 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *args], os.environ)""",
         self.assertEqual(self.identity(self.path), "")
         row = self.status_row(trust_all=True)
         self.assertIs(row["trusted"], False)
-        self.assertTrue(row["complete"], row["error"])
+        self.assertEqual(row["complete"], LANDLOCK, row["error"])
         for trust_all in (False, True):
             with self.subTest(trust_all=trust_all):
                 result = self.fetched(trust_all=trust_all)
@@ -1719,9 +1703,10 @@ esac''',
 class LifecycleTest(HelperTest):
     def test_sigterm_kills_running_git_children(self):
         # Plain Git (no namespace) so the fake's PID is the host's.
-        self.without_bwrap()
         pidfile = self.root / "child.pid"
-        self.fake("git", f"echo $$ > {pidfile}.tmp && mv {pidfile}.tmp {pidfile}\nexec sleep 30")
+        fifo = self.root / "wait"
+        os.mkfifo(fifo)
+        self.unpinned_git_fixture(f'echo "$BASHPID" > "{pidfile}"\nread -r -t 30 <> "{fifo}"')
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
         helper = subprocess.Popen(
@@ -1731,7 +1716,9 @@ class LifecycleTest(HelperTest):
             stderr=subprocess.DEVNULL,
         )
         deadline = time.monotonic() + 10
-        while not pidfile.exists() and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
             time.sleep(0.02)
         child = int(pidfile.read_text())
         helper.send_signal(signal.SIGTERM)
@@ -1747,9 +1734,7 @@ class LifecycleTest(HelperTest):
         self.fail("git child outlived the helper")
 
     def test_sigterm_removes_the_syncing_marker(self):
-        self.without_bwrap()
-        pidfile = self.root / "child.pid"
-        self.fake("git", f"echo $$ > {pidfile}.tmp && mv {pidfile}.tmp {pidfile}\nexec sleep 30")
+        self.fake("git", "exec sleep 30")
         repo = self.root / "repo"
         (repo / ".git").mkdir(parents=True)
         helper = subprocess.Popen(

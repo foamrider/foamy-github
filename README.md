@@ -6,7 +6,7 @@ Local Git repository status, fetch, push, and pull.
 
 ## Install
 
-Requires Omarchy 4.5 on x86_64 or aarch64,
+Requires Omarchy 4.5 or 4.6 on x86_64 or aarch64,
 Git, Bash, `bubblewrap` (standard on Omarchy), `jq` and `wl-clipboard`. The
 plugin's helper is a bundled static binary (`bin/<arch>/foamy-github-helper`),
 so nothing is built on install; on other CPUs the panel says the helper isn't
@@ -133,7 +133,7 @@ after them.
 The overrides are worked out from a snapshot of the repository's config, but
 each Git command reads the config again. A repository changed during a check,
 for example by an include adding a filter that `.gitattributes` already
-selects, could slip past them. So untrusted **status checks** also run under a
+selects, could slip past them. Where available, untrusted **status checks** also run under a
 [Landlock](https://docs.kernel.org/userspace-api/landlock.html) execute
 restriction, applied by the helper itself right before it starts Git (inside
 the namespace below when there is one): only the Git binary and its loader
@@ -208,12 +208,13 @@ therefore invisible to Git, and Landlock stays on as a second layer. Values
 are kept as Git read them: a bare boolean (`filemode` with no value, which is
 true) stays a bare key, not an empty value (false).
 
-Without bubblewrap the checks fall back to the snapshot overrides plus
-Landlock, which leaves a race: someone who can already write into the
-repository could change its config during a check. Where Landlock is missing (Omarchy's kernel has
-it), status checks fall back to the snapshot overrides alone. A repository
-rewritten during a check could then still run a filter; the trust settings
-can't close that gap. Your global Git config, credential helpers (for example `gh auth
+Without bubblewrap, untrusted status checks use the snapshot overrides and
+Landlock. The config can change between Git commands, but the exec restriction
+still applies. Without Landlock, the pinned namespace and frozen config
+protect the check. If neither protection is available, the row shows **Status
+unavailable** before Git reads the repository. Open it in lazygit to inspect it.
+
+Your global Git config, credential helpers (for example `gh auth
 git-credential`) and SSH agent keep working. Repository-local credential
 helpers and unusual repository-local SSH commands don't apply to automatic
 fetches: such a repository shows the authentication error on its row, and you

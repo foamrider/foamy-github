@@ -136,8 +136,8 @@
 //!   not): untrusted read commands may execute only Git and its ELF
 //!   interpreter. Inside bubblewrap this helper restricts itself and then
 //!   executes Git (`exec-only --allow <path>… -- <git> …`, internal),
-//!   since a Landlock-restricted process can't mount. Without Landlock or
-//!   bubblewrap the remaining layers apply, as before.
+//!   since a Landlock-restricted process can't mount. Without either protection,
+//!   automatic status returns an unavailable row before reading Git config.
 //!
 //! # Environment
 //!

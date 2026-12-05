@@ -143,10 +143,13 @@ trap 'echo "term $sub $$" >> "$state/calls.log"; exit 143' TERM
 if grep -qx deadline "$state/block"; then
   case "$sub" in
     push)
-      export PATH="$state/bin"
+      export PATH="$state/bin:/usr/bin"
       exec @NATIVE@ push "$state/repo" --folders-json "[{\"path\":\"$state/repo\",\"depth\":0}]"
       ;;
     status)
+      if IFS= read -r -t 0.05 child < "$state/owned-child"; then
+        printf '%s\n' "$child" >> "$state/calls.log"
+      fi
       if flock -n "$state/child.lock" true; then
         echo "released child $$" >> "$state/calls.log"
       else
@@ -1287,14 +1290,18 @@ def lifecycle(host, label, steps, theme):
         # group. Its child holds the lock even if only the Git wrapper dies.
         (state / "repo/.git").mkdir(parents=True)
         (state / "bin").mkdir()
+        # The real Bubblewrap namespace can signal through this FIFO while
+        # keeping every regular fixture file read-only.
+        (state / "child.lock").touch()
+        os.mkfifo(state / "owned-child")
         git = state / "bin/git"
         git.write_text(
             "#!/bin/bash\n"
             '[ "$1" = --version ] && exit 0\n'
-            f'exec 8>"{state}/child.lock"\n'
+            f'exec 8<"{state}/child.lock"\n'
             "/usr/bin/flock 8\n"
             "/usr/bin/sleep 5 &\n"
-            f'echo "owned child $!" >> "{state}/calls.log"\n'
+            f'echo "owned child $!" > "{state}/owned-child"\n'
             "wait\n"
         )
         git.chmod(0o700)
@@ -1310,7 +1317,10 @@ def lifecycle(host, label, steps, theme):
         # NetworkManager only once, at start.
         run.start_buses()
         try:
-            with fake_nm.start(run.system_bus_address, state / "connectivity"):
+            with (
+                os.fdopen(os.open(state / "owned-child", os.O_RDWR), "rb"),
+                fake_nm.start(run.system_bus_address, state / "connectivity"),
+            ):
                 run.start()
                 run.wait(180)
         finally:
