@@ -178,13 +178,13 @@ ShellRoot {
         check(footer.refreshHasCursor, "Refresh is the last stop")
         check(!pullAll.actionEnabled && !pullAllHadCursor, "Pull all is off and no stop with nothing to pull")
         // Enter on Refresh asks for a fetch; the harness has no network, so none runs.
-        view.activateRequested()
+        view.activateRequested(Qt.NoModifier)
         check(view.statusTitle === "Waiting for network…" && !Plugin.Service.syncing,
           "Enter on Refresh waits for the network: " + view.statusTitle)
         // Up and Enter on Settings open it (step 2 waits for that).
         view.moveRequested(0, -1)
         check(band.settingsHasCursor, "Up: back on Settings")
-        view.activateRequested()
+        view.activateRequested(Qt.NoModifier)
       } else if (n === 2) {
         check(panels[1].editingSettings, "settings open")
         // Step 3 checks the paste errors in Norwegian.
