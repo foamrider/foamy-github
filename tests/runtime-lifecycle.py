@@ -309,7 +309,7 @@ ShellRoot {
   }
   readonly property var trustRepo: [{ path: "@REPO@", identity: "1:2:3|1:2:3" }]
   function saveTrust(entries, then) {
-    service.localTrust.save(service.localTrust.entries, entries, function(ok) {
+    service.localTrust.save(service.localTrust.entries, entries, shell, function(ok) {
       check(ok, "saving the local trust fixture: " + service.localTrust.error)
       if (then) then()
     })

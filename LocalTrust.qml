@@ -40,32 +40,42 @@ Item {
     }, null)
   }
 
-  function save(before, next, done) {
+  // A panel can disappear between the write and its confirming read. Keep
+  // the request in the writer and deliver its result only to a live owner.
+  function completion(owner, done) {
+    return function (ok, message) {
+      if (done && Qt.isQtObject(owner))
+        done(ok, message)
+    }
+  }
+
+  function save(before, next, owner, done) {
+    const report = completion(owner, done)
     if (!active || !ready || busy || Model.validTrustedList(next) !== true) {
-      if (done)
-        done(false, error || (busy ? "A trust change is in progress. Try again." : "Could not save local repository trust."))
+      report(false, error || (busy ? "A trust change is in progress. Try again." : "Could not save local repository trust."))
       return false
     }
     launch({
       op: "update",
       before: before,
       entries: next
-    }, done)
+    }, report)
     return true
   }
 
   // Queue individual Settings edits, never old whole-list snapshots. The
   // helper compares each edit with the last confirmed state before writing.
-  function edit(entry, trusted, done) {
+  function edit(entry, trusted, owner, done) {
+    const report = completion(owner, done)
     if (!active || !ready || edits.length >= 256) {
-      done(false, error || (ready ? "A trust change is in progress. Try again." : "Could not save local repository trust."))
+      report(false, error || (ready ? "A trust change is in progress. Try again." : "Could not save local repository trust."))
       return
     }
     edits = edits.concat([
       {
         entry: entry,
         trusted: trusted,
-        done: done
+        done: report
       }
     ])
     advance()
@@ -191,20 +201,20 @@ Item {
     }
     const operationError = error || failedWrite
     failedWrite = ""
-    if (!ok) {
-      const cancelled = edits
+    const cancelled = ok ? [] : edits
+    if (!ok)
       edits = []
-      cancelled.forEach(function (item) {
-        item.done(false, operationError)
-      })
-    }
     job = null
-    if (done)
-      done(completed, operationError)
-    if (ok && edits.length > 0)
+    // Settle the writer and schedule its remaining work before reporting to UI.
+    if (edits.length > 0)
       Qt.callLater(root.advance)
     if (active && readAgain)
       Qt.callLater(root.reload)
+    cancelled.forEach(function (item) {
+      item.done(false, operationError)
+    })
+    if (done)
+      done(completed, operationError)
   }
 
   onLegacyChanged: if (active && !initialized)

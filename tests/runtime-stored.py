@@ -304,16 +304,16 @@ ShellRoot {
   Component.onCompleted: {
     wait.waitFor(function() { return store.ready && !store.busy }, 7000, function() {
       check(store.entries.length === 1, "the saved approval loaded")
-      store.save(store.entries, store.entries.concat([{path:"/missing",identity:old.identity}]), function(ok, error) {
+      store.save(store.entries, store.entries.concat([{path:"/missing",identity:old.identity}]), shell, function(ok, error) {
         shell.firstFailed = !ok && !!error
         shell.reports++
       })
-      store.edit(old, false, function(ok) { shell.revoked = ok; shell.reports++ })
+      store.edit(old, false, shell, function(ok) { shell.revoked = ok; shell.reports++ })
       wait.waitFor(function() { return shell.reports === 2 && !store.busy }, 7000, function() {
         check(shell.firstFailed && shell.revoked && store.entries.length === 0,
               "failed grant reports its error and the queued revocation reaches disk")
         check(store.error === "", "successful reread has no load error")
-        store.save(store.entries, [{path:"/held", identity:old.identity}], function() { shell.oldCallback = true })
+        store.save(store.entries, [{path:"/held", identity:old.identity}], shell, function() { shell.oldCallback = true })
         wait.waitFor(function() { progress.reload(); return progress.text() === "started" }, 7000, function() {
           store.active = false
           store.active = true

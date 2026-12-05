@@ -216,7 +216,7 @@ ShellRoot {
           return entry.path === "@EPSILON@" ? { path: entry.path, identity: "@REPLACEMENT_ID@" } : entry
         })
         phase = 32
-        service.localTrust.save(before, next, function(ok) {
+        service.localTrust.save(before, next, shell, function(ok) {
           check(ok && service.trustedRepositories.some(function(entry) {
             return entry.path === "@EPSILON@" && entry.identity === "@REPLACEMENT_ID@"
           }), "the replacement is approved while alpha holds Pull all")

@@ -252,7 +252,7 @@ Panel {
   }
 
   function saveTrustEntry(entry, trusted) {
-    Service.localTrust.edit(entry, trusted, function (ok, message) {
+    Service.localTrust.edit(entry, trusted, root, function (ok, message) {
       if (!ok && Service.localTrust.ready)
         root.settingsError = FoamyI18n.t(message)
     })
@@ -275,23 +275,39 @@ Panel {
   // Without the approvals in the Service after reflectTimeoutMs it doesn't
   // start (they would be left out) and says so; with them it stops waiting
   // for the scan. Every Pull all waits until the Service is idle.
-  property var trustPrompt: null
-  property var trustPromptUnapprovable: []
-  property var trustPromptTargets: []
-  property string trustPromptFolders: ""
-  property string trustPromptError: ""
-  // The exact approvals and targets for the local write in progress.
-  property var trustSave: null
-  // { targets, leftOut, trust: entries or null, folders, timedOut }
-  property var pendingPullAll: null
-  readonly property bool trustPromptSaving: trustPrompt !== null && (trustSave !== null || pendingPullAll !== null)
+  // One record from P to the start of Pull all, null when idle:
+  //   { phase, entries, targets, folderGeneration, unapprovable, error, timedOut }
+  // `entries` are the repositories the prompt asks about. `targets` and
+  // `folderGeneration` identify the targets and folders when it opened. Phases:
+  //   prompt     the prompt asks; `error` is its warning line
+  //   saving     Trust and pull is saving the trust of `entries`
+  //   cancelled  closed while saving: the save still ends, nothing pulls
+  //   trusted    the trust is saved; Pull all waits to start without
+  //              leaving any out, with the prompt shown as saving
+  //   skipped    Skip: Pull all waits to start, leaving `entries` out
+  // Pull all can't be asked for again until the record ends, so a save's
+  // result always meets its own record.
+  // Returning to the original folders still invalidates a previous gesture.
+  property int folderGeneration: 0
+  property var pullAllFlow: null
+  readonly property string pullAllPhase: pullAllFlow === null ? "" : pullAllFlow.phase
+  readonly property bool trustPromptShown: pullAllPhase === "prompt" || pullAllPhase === "saving" || pullAllPhase === "trusted"
+  readonly property var trustPrompt: trustPromptShown ? pullAllFlow.entries : null
+  readonly property var trustPromptUnapprovable: trustPromptShown ? pullAllFlow.unapprovable : []
+  readonly property string trustPromptError: pullAllPhase === "prompt" ? pullAllFlow.error : ""
+  readonly property bool trustPromptSaving: pullAllPhase === "saving" || pullAllPhase === "trusted"
   readonly property string pullAllChangedText: "The repositories changed, so Pull all didn't start. Try Pull all again."
   readonly property string trustSavedChangedText: "Trust saved, but the repositories changed, so Pull all didn't start. Try Pull all again."
   readonly property string trustSavedNoPullText: "Trust saved; Pull all didn't start. Try Pull all again."
+  function movePullAllFlow(changes) {
+    pullAllFlow = Object.assign({}, pullAllFlow, changes)
+  }
+  function endPullAllFlow() {
+    trustPromptDeadline.stop()
+    pullAllFlow = null
+  }
   function requestPullAll() {
-    // Not while an answer is still on its way (a pending Pull all, or a save
-    // of the trust after the prompt was closed).
-    if (Service.busy || !Service.active || Service.pullableRepos.length === 0 || trustPrompt !== null || pendingPullAll !== null || trustSave !== null)
+    if (Service.busy || !Service.active || Service.pullableRepos.length === 0 || pullAllFlow !== null)
       return
     var targets = Model.pullTargets(Service.pullableRepos)
     var entries = Service.untrustedPullable
@@ -299,162 +315,155 @@ Panel {
       Service.pullAll(targets, [])
       return
     }
-    trustPromptError = ""
-    trustPromptTargets = targets
-    trustPromptFolders = Service.folderArguments
-    trustPromptUnapprovable = JSON.parse(JSON.stringify(Service.unapprovablePullable))
-    trustPrompt = JSON.parse(JSON.stringify(entries))
-  }
-  function closeTrustPrompt() {
-    trustPrompt = null
-    trustPromptTargets = []
-    trustPromptUnapprovable = []
-    trustPromptError = ""
+    pullAllFlow = {
+      phase: "prompt",
+      entries: JSON.parse(JSON.stringify(entries)),
+      targets: targets,
+      folderGeneration: folderGeneration,
+      unapprovable: JSON.parse(JSON.stringify(Service.unapprovablePullable)),
+      error: "",
+      timedOut: false
+    }
   }
   // Back, Esc, closing the popup or opening Settings.
   function cancelTrustPrompt() {
-    if (trustPrompt === null)
-      return
-    // The trust is saved already; only the pull is cancelled.
-    if (pendingPullAll !== null && pendingPullAll.trust !== null) {
-      trustPromptDeadline.stop()
-      pendingPullAll = null
+    if (pullAllPhase === "prompt") {
+      endPullAllFlow()
+    } else if (pullAllPhase === "saving") {
+      movePullAllFlow({
+        phase: "cancelled"
+      })
+    } else if (pullAllPhase === "trusted") {
+      // The trust is saved already; only the pull is cancelled.
+      endPullAllFlow()
       Service.reportPullAllProblem(trustSavedNoPullText)
     }
-    closeTrustPrompt()
   }
   function skipTrustPrompt() {
-    if (trustPrompt === null || trustPromptSaving)
+    if (pullAllPhase !== "prompt")
       return
-    pendingPullAll = {
-      targets: trustPromptTargets,
-      leftOut: trustPrompt,
-      trust: null,
-      folders: trustPromptFolders,
-      timedOut: false
-    }
-    closeTrustPrompt()
+    movePullAllFlow({
+      phase: "skipped"
+    })
     Qt.callLater(root.runPendingPullAll)
   }
   function acceptTrustPrompt() {
-    if (trustPrompt === null || trustPromptSaving)
+    if (pullAllPhase !== "prompt")
       return
     if (trustLocked || Service.localTrust.busy) {
-      trustPromptError = FoamyI18n.t(Service.localTrust.error || "A trust change is in progress. Try again.")
+      movePullAllFlow({
+        error: FoamyI18n.t(Service.localTrust.error || "A trust change is in progress. Try again.")
+      })
       return
     }
     var before = Service.trustedRepositories
     var list = before
-    trustPrompt.forEach(function (entry) {
+    pullAllFlow.entries.forEach(function (entry) {
       list = Model.withTrust(list, entry, true)
     })
-    trustPromptError = ""
-    // Keep the targets even if the user closes the prompt during the write.
-    trustSave = {
-      entries: trustPrompt,
-      targets: trustPromptTargets,
-      folders: trustPromptFolders
-    }
-    Service.localTrust.save(before, list, function (ok, message) {
+    movePullAllFlow({
+      phase: "saving",
+      error: ""
+    })
+    Service.localTrust.save(before, list, root, function (ok, message) {
       if (ok)
         root.trustSaved(Service.trustedRepositories)
       else
         root.trustSaveFailed(message)
     })
   }
+  // The prompt still shows what it asked about.
+  function trustPromptCurrent() {
+    var flow = pullAllFlow
+    return folderGeneration === flow.folderGeneration && Model.promptKey(Model.pullTargets(Service.pullableRepos)) === Model.promptKey(flow.targets) && Model.promptKey(Service.untrustedPullable) === Model.promptKey(flow.entries)
+  }
   function trustSaveFailed(error) {
-    trustSave = null
+    var label = error || "Couldn't save the setting."
+    if (pullAllPhase === "cancelled") {
+      endPullAllFlow()
+      Service.reportPullAllProblem(label)
+      return
+    }
     // While it saved, the prompt stayed open through changes: offer the
     // answer again only for what it still shows.
-    if (trustPrompt !== null && (Service.folderArguments !== trustPromptFolders || Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(trustPromptTargets) || Model.promptKey(Service.untrustedPullable) !== Model.promptKey(trustPrompt))) {
-      closeTrustPrompt()
+    if (!trustPromptCurrent()) {
+      endPullAllFlow()
       Service.reportPullAllProblem(pullAllChangedText)
       return
     }
-    var label = error || "Couldn't save the setting."
-    if (trustPrompt !== null)
-      trustPromptError = FoamyI18n.t(label)
-    else
-      Service.reportPullAllProblem(label)
+    movePullAllFlow({
+      phase: "prompt",
+      error: FoamyI18n.t(label)
+    })
   }
   function trustSaved(value) {
-    var save = trustSave
-    trustSave = null
-    var kept = save.entries.every(function (entry) {
+    var kept = pullAllFlow.entries.every(function (entry) {
       return Model.isTrusted(value, entry)
     })
     // Cancelled while the save ran: the trust is saved, nothing pulls.
-    if (trustPrompt === null) {
+    if (pullAllPhase === "cancelled") {
+      endPullAllFlow()
       if (kept)
         Service.reportPullAllProblem(trustSavedNoPullText)
       return
     }
     // A later save of the list replaced the prompt's without its entries.
     if (!kept) {
-      closeTrustPrompt()
+      endPullAllFlow()
       Service.reportPullAllProblem(pullAllChangedText)
       return
     }
-    pendingPullAll = {
-      targets: save.targets,
-      leftOut: [],
-      trust: save.entries,
-      folders: save.folders,
+    movePullAllFlow({
+      phase: "trusted",
       timedOut: false
-    }
+    })
     trustPromptDeadline.restart()
     Qt.callLater(root.runPendingPullAll)
   }
   function runPendingPullAll() {
-    var pending = pendingPullAll
-    if (pending === null)
+    var flow = pullAllFlow
+    var trusting = pullAllPhase === "trusted"
+    if (!trusting && pullAllPhase !== "skipped")
       return
     // After Trust and pull, the warning says the answer was saved.
-    var changedText = pending.trust !== null ? trustSavedChangedText : pullAllChangedText
-    if (Service.folderArguments !== pending.folders || Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(pending.targets)) {
-      finishPendingPullAll()
+    var changedText = trusting ? trustSavedChangedText : pullAllChangedText
+    if (folderGeneration !== flow.folderGeneration || Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(flow.targets)) {
+      endPullAllFlow()
       Service.reportPullAllProblem(changedText)
       return
     }
     var trusted = Service.trustedRepositories
-    if (pending.trust !== null) {
+    if (trusting) {
       // Without the approvals in the Service, the helper would leave out
       // exactly the repositories just trusted.
-      if (!pending.trust.every(function (entry) {
+      if (!flow.entries.every(function (entry) {
         return Model.isTrusted(trusted, entry)
       })) {
-        if (pending.timedOut) {
-          finishPendingPullAll()
+        if (flow.timedOut) {
+          endPullAllFlow()
           Service.reportPullAllProblem(trustSavedNoPullText)
         }
         return
       }
       // The status scanned with that trust: the watcher's restart leaves the
       // Service idle for a moment before its scan starts.
-      if (!pending.timedOut && Service.statusTrust !== Service.trustArguments)
+      if (!flow.timedOut && Service.statusTrust !== Service.trustArguments)
         return
     }
     if (Service.busy)
       return
-    finishPendingPullAll()
-    if (Service.pullAll(pending.targets, pending.leftOut) === "changed")
+    endPullAllFlow()
+    if (Service.pullAll(flow.targets, trusting ? [] : flow.entries) === "changed")
       Service.reportPullAllProblem(changedText)
-  }
-  function finishPendingPullAll() {
-    var trusting = pendingPullAll !== null && pendingPullAll.trust !== null
-    trustPromptDeadline.stop()
-    pendingPullAll = null
-    if (trusting)
-      closeTrustPrompt()
   }
   Timer {
     id: trustPromptDeadline
     interval: Math.max(1, prefs.reflectTimeoutMs)
     repeat: false
     onTriggered: {
-      if (root.pendingPullAll === null)
+      if (root.pullAllPhase !== "trusted")
         return
-      root.pendingPullAll = Object.assign({}, root.pendingPullAll, {
+      root.movePullAllFlow({
         timedOut: true
       })
       root.runPendingPullAll()
@@ -473,8 +482,9 @@ Panel {
     }
     // Other folders: the open prompt's repositories may no longer be found.
     function onFolderArgumentsChanged() {
+      root.folderGeneration++
       Qt.callLater(root.runPendingPullAll)
-      if (root.trustPrompt !== null && !root.trustPromptSaving && Service.folderArguments !== root.trustPromptFolders) {
+      if (root.pullAllPhase === "prompt") {
         root.cancelTrustPrompt()
         Service.reportPullAllProblem(root.pullAllChangedText)
       }
@@ -483,11 +493,11 @@ Panel {
     // about, or what Pull all would pull, may no longer be what it shows.
     function onPullableReposChanged() {
       Qt.callLater(root.runPendingPullAll)
-      if (root.trustPrompt !== null && !root.trustPromptSaving && Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(root.trustPromptTargets))
+      if (root.pullAllPhase === "prompt" && Model.promptKey(Model.pullTargets(Service.pullableRepos)) !== Model.promptKey(root.pullAllFlow.targets))
         root.cancelTrustPrompt()
     }
     function onUntrustedPullableChanged() {
-      if (root.trustPrompt !== null && !root.trustPromptSaving && Model.promptKey(Service.untrustedPullable) !== Model.promptKey(root.trustPrompt))
+      if (root.pullAllPhase === "prompt" && Model.promptKey(Service.untrustedPullable) !== Model.promptKey(root.pullAllFlow.entries))
         root.cancelTrustPrompt()
     }
   }
