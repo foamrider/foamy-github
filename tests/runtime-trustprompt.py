@@ -9,7 +9,8 @@ timed polling and with live monitoring (the helper's watcher).
 The first launch imports a matching legacy pin and rejects a mismatched
 pin. Local Git hooks and commit IDs record the result of each pull. A gate
 around the real trust-store helper holds individual updates so the prompt
-can be cancelled, the targets changed or another save attempted. A fresh
+can be cancelled, the targets changed or another save attempted. Two panels
+also share this gate while the panel that requested a write is destroyed. A fresh
 shell then opens the same machine-local store with different legacy data.
 Requires ~/GitHub/Personal/foamy-kit (or FOAMY_KIT), the bundled native
 helper and an Omarchy 4.5 host (or FOAMY_HOST_45)."""
@@ -40,6 +41,9 @@ import "plugin" as Plugin
 ShellRoot {
   id: shell
   property var panel: null
+  property Item peer: null
+  property int pulls: 0
+  readonly property string scene: "@SCENE@"
   property int checks: 0
   property int savedBefore: 0
   readonly property var store: Plugin.Service.localTrust
@@ -93,8 +97,9 @@ ShellRoot {
   Connections {
     target: Plugin.Service
     function onPullingAllChanged() {
-      if (Plugin.Service.pullingAll)
-        shell.check(Plugin.Service.statusTrust === Plugin.Service.trustArguments, "Pull all started before the status was scanned with the trust in effect")
+      if (!Plugin.Service.pullingAll) return
+      shell.pulls++
+      shell.check(Plugin.Service.statusTrust === Plugin.Service.trustArguments, "Pull all started before the status was scanned with the trust in effect")
     }
   }
 
@@ -123,23 +128,61 @@ ShellRoot {
   }
   Component { id: barComponent; MockBar { barSize: 34 } }
 
+  FileView { id: updates; path: "@GATE@.updates"; blockLoading: true; printErrors: false }
+  function updateCount() { updates.reload(); return String(updates.text() || "").trim().split("\n").filter(Boolean).length }
+  function newPanel(settings) {
+    var component = Qt.createComponent(Qt.resolvedUrl("plugin/Panel.qml"))
+    if (component.status !== Component.Ready) { check(false, "load " + component.errorString()); Qt.quit(); return null }
+    var bar = barComponent.createObject(shell, { moduleName: "foamy.github" })
+    return component.createObject(host, { bar: bar, x: 1500, y: 0, width: 40, height: 34, settings: settings })
+  }
   Component.onCompleted: {
     if (!store) { check(false, "Service has no machine-local trust store"); Qt.callLater(finish); return }
     if (!restarted) store.commandOverride = ["trust-store-gate"]
-    var component = Qt.createComponent(Qt.resolvedUrl("plugin/Panel.qml"))
-    if (component.status !== Component.Ready) { console.log("FOAMY FAIL load " + component.errorString()); Qt.quit(); return }
-    var bar = barComponent.createObject(shell, { moduleName: "foamy.github" })
-    panel = component.createObject(host, { bar: bar, x: 1500, y: 0, width: 40, height: 34,
-      settings: { repositoryFolders: [{ path: "@ROOT@", depth: 2 }], inotifyEnabled: @INOTIFY@,
-                  refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true,
-                  trustedRepositories: restarted ? [approval("beta")] : [approval("alpha"), {path: "@ROOT@/beta", identity: approval("alpha").identity}] } })
+    panel = newPanel({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }], inotifyEnabled: @INOTIFY@,
+      refreshIntervalSec: 0, fetchIntervalSec: 86400, trustRepositoryConfig: true,
+      trustedRepositories: restarted ? [approval("beta")] : [approval("alpha"), {path: "@ROOT@/beta", identity: approval("alpha").identity}] })
     panel.open()
     step.next()
   }
 
   FoamyWait { id: wait }
   // Each step: when it may run, and what it does.
-  readonly property var steps: restarted ? restartSteps : firstSteps
+  readonly property var steps: scene !== "" ? ownerSteps : restarted ? restartSteps : firstSteps
+  // Both real panels use one store. Hold the first write through the loss of its owner.
+  readonly property var ownerSteps: [
+    { ready: function() { return store.ready && !store.busy && settled() && Plugin.Service.untrustedPullable.length === 4 }, run: function() {
+      peer = newPanel(panel.settings)
+      if (scene === "grant") {
+        panel.requestPullAll()
+        peer.requestPullAll()
+        peer.acceptTrustPrompt()
+      } else {
+        peer.setTrusted(approval("beta"), true)
+      }
+    } },
+    { ready: function() { return updateCount() === 1 }, run: function() {
+      if (scene === "grant") gate.start("fail")
+    } },
+    { ready: function() { return scene !== "grant" || (gate.done && !store.busy && settled()) }, run: function() {
+      if (scene === "grant") {
+        check(peer.trustPromptError !== "" && panel.trustPrompt !== null && panel.trustPromptError === "",
+          "a failed grant and reread report only to the panel that accepted")
+        peer.acceptTrustPrompt()
+      }
+    } },
+    { ready: function() { return updateCount() === (scene === "grant" ? 2 : 1) }, run: function() {
+      panel.setTrusted(approval("alpha"), false)
+      store.reload()
+      peer.destroy()
+    } },
+    { ready: function() { return peer === null }, run: function() { gate.start(scene === "grant" ? "ok" : "fail") } },
+    { ready: function() { return gate.done && updateCount() === (scene === "grant" ? 3 : 2) }, run: function() { gate.start("ok") } },
+    { ready: function() { return gate.done && !store.busy && settled() }, run: function(service) {
+      check(hasPins(scene === "grant" ? ["beta", "delta", "eta", "gamma"] : []), "the surviving panel revoked alpha")
+      check(pulls === 0 && panel.settingsError === "" && service.operationError === "", "only the living owner gets its own result")
+    } }
+  ]
   readonly property var restartSteps: [
     { ready: function() { return store.ready && settled() && Plugin.Service.repos.length === 6 && keysIn(view()) }, run: function(service) {
       check(service.statusTrust !== "*", "restart granted global status trust")
@@ -195,6 +238,7 @@ ShellRoot {
       service.refresh()
       named(view(), "githubTrustPromptSkip").clicked()
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 1 }] })
+      reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
     } },
     { ready: function() { return settled() && Plugin.Service.operationError !== "" }, run: function(service) {
       check(idle() && service.operationError === shell.changedText, "Skip saved no trust: " + service.operationError)
@@ -242,12 +286,13 @@ ShellRoot {
       check(trustGlyph().name === "refresh-cw", "Trust and pull shows the loading indicator while saving")
       check(store.busy && panel.trustPromptSaving && idle(), "Pull all waits for the local write")
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 1 }] })
+      reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
       gate.start("ok")
     } },
-    { ready: function() { return gate.done && !store.busy && panel.trustPrompt === null && Plugin.Service.operationError !== "" }, run: function(service) {
+    { ready: function() { return gate.done && !store.busy && panel.trustPrompt === null && (Plugin.Service.operationError !== "" || pulls > 1) }, run: function(service) {
       check(hasPins(["alpha","beta","delta","eta","zeta"]), "Trust and pull saved exactly the displayed identities")
-      check(service.operationError === shell.savedChangedText && idle() && service.actionStatus === "",
-        "changed folders cancel the pull after the grant: " + service.operationError)
+      check(service.operationError === shell.savedChangedText && idle() && pulls === 1 && service.actionStatus === "",
+        "A -> B -> A during the grant cancels this pull: pulls=" + pulls + ", result=" + service.operationError)
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
       change.start('mv "$1" "$2"', ["@ROOT@/zeta", "@PARK@/zeta"])
     } },
@@ -262,7 +307,7 @@ ShellRoot {
       check(store.busy, "the Settings removal waits for the helper")
       // A second full-list save cannot replace the active edit.
       var rejected = false
-      store.save(store.entries, [], function(ok, message) { rejected = !ok && !!message })
+      store.save(store.entries, [], shell, function(ok, message) { rejected = !ok && !!message })
       check(rejected && store.error === "", "the concurrent whole-list save was refused")
       gate.start("ok")
     } },
@@ -337,15 +382,23 @@ ShellRoot {
         "the prompt explains that closing it cancels the pull")
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
       check(panel.trustPrompt === null && idle(), "Esc closes a pending grant")
+      // Pull all again before the cancelled save ends: no new prompt and no
+      // pull until the old save's result has been reported.
+      ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
+      check(panel.trustPrompt === null && idle() && store.busy, "P waits for the cancelled save: " + prompted())
       gate.start("fail")
     } },
     { ready: function() { return gate.done && !store.busy && Plugin.Service.operationError !== "" }, run: function(service) {
       check(panel.trustPrompt === null && idle() && hasPins(["alpha","delta","eta","zeta"]),
         "the cancelled grant failed without reopening the prompt: " + service.operationError)
       service.operationErrors = []
+      // After the old save's result, P asks again.
       openPrompt()
+      check(prompted() === '["beta"]' && panel.trustPromptError === "" && !panel.trustPromptSaving, "a new prompt opens after the failed save: " + prompted())
       grant()
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+      ev.keyClick(Qt.Key_P, Qt.NoModifier, -1)
+      check(panel.trustPrompt === null && idle() && store.busy, "P waits for the second cancelled save: " + prompted())
       gate.start("ok")
     } },
     { ready: function() { return gate.done && !store.busy && settled() && Plugin.Service.operationError !== "" }, run: function(service) {
@@ -381,6 +434,7 @@ ShellRoot {
       check(prompted() === '["beta"]', "beta is still untrusted")
       grant()
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 1 }] })
+      reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
       gate.start("fail")
     } },
     { ready: function() { return gate.done && !store.busy && panel.trustPrompt === null }, run: function(service) {
@@ -564,7 +618,7 @@ sys.exit(subprocess.run([os.environ["TRUST_TEST_HELPER"], "trust-store"], input=
 """
 
 
-def run_shell(host, mode, mode_dir, restarted):
+def run_shell(host, mode, mode_dir, restarted, scene=""):
     gate = mode_dir / "gate"
     shell = (
         SHELL.replace("@IDENTITIES@", json.dumps(IDENTITIES))
@@ -572,6 +626,7 @@ def run_shell(host, mode, mode_dir, restarted):
         .replace("@PARK@", str(PARK))
         .replace("@GATE@", str(gate))
         .replace("@INOTIFY@", mode)
+        .replace("@SCENE@", scene)
         .replace("@RESTART@", "true" if restarted else "false")
     )
     run = harness.Run(
@@ -608,17 +663,34 @@ def run_shell(host, mode, mode_dir, restarted):
     return run.ok
 
 
+def reset_clones():
+    for name, clone in clones.items():
+        git(clone, "reset", "-q", "--hard", "origin/main" if name == "zeta" else remote_head + "~2")
+    (clones["gamma"] / "changed.txt").unlink(missing_ok=True)
+    for mark in MARKS.iterdir():
+        mark.unlink()
+
+
 status = 0
 for host in harness.available_hosts(what="runtime-trustprompt"):
+    for scene in ("grant", "settings"):
+        reset_clones()
+        state = FIXTURE / f"state-{host}-{scene}"
+        state.mkdir(mode=0o700)
+        if not run_shell(host, "false", state, False, scene):
+            status = 1
+            continue
+        pins = json.loads((state / "foamy-github/trusted-repositories.json").read_text())
+        paths = {row["path"]: row["identity"] for row in pins}
+        kept = ("beta", "delta", "eta", "gamma") if scene == "grant" else ()
+        if paths != {PATHS[name]: IDENTITIES[PATHS[name]] for name in kept}:
+            sys.exit(f"{host} {scene}: queued revocation did not reach disk")
+        print(f"{host}: destroyed {scene} owner and surviving panel's revocation passed")
     for mode in ("false", "true"):
         what = f"{host} ({'live monitoring' if mode == 'true' else 'polling'})"
         mode_dir = FIXTURE / f"state-{host}-{mode}"
         mode_dir.mkdir(mode=0o700)
-        for name, clone in clones.items():
-            git(clone, "reset", "-q", "--hard", "origin/main" if name == "zeta" else remote_head + "~2")
-        (clones["gamma"] / "changed.txt").unlink(missing_ok=True)
-        for mark in MARKS.iterdir():
-            mark.unlink()
+        reset_clones()
         if not run_shell(host, mode, mode_dir, False):
             sys.exit(f"{what}: first launch failed")
         if not (mode_dir / "foamy-github/trusted-repositories.json").is_file():

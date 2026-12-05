@@ -416,7 +416,7 @@ pub struct Pin {
     env: Vec<(&'static str, Vec<u8>)>,
 }
 
-fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
+pub(crate) fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let result = match dir {
         Some(dir) => rustix::fs::openat(dir, paths::os(path), flags, Mode::empty()),
