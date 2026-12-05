@@ -1341,12 +1341,15 @@ esac''',
         self.on_git(swap)
         result = self.fetched()
         # The path is a symlink by the next Git command: bubblewrap refuses to
-        # mount the pinned worktree there, so nothing runs after the swap. The
-        # text is bubblewrap's own; a bubblewrap update or a helper that
-        # detects the swap itself changes it.
+        # mount the pinned worktree there, so nothing runs after the swap.
+        # Older bubblewrap reports the failed bind instead of naming the symlink.
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["attempts"], 0, result)
-        self.assertIn("Can't mount on symlink destination", result["message"], result)
+        self.assertRegex(
+            result["message"],
+            r"bwrap: Can't (?:mount on symlink destination|bind mount .* on .*: "
+            r"Unable to mount source on destination: No such file or directory)",
+        )
         self.assertEqual(
             self.repo_git("rev-parse", "refs/remotes/origin/main", cwd=victim).strip(),
             victim_before,

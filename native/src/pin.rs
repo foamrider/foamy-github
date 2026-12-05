@@ -425,6 +425,18 @@ fn open_directory_at(dir: Option<&OwnedFd>, path: &[u8]) -> Result<OwnedFd> {
     result.at(path)
 }
 
+/// Bubblewrap 0.9 cannot set up a bind destination below an absolute symlink.
+fn metadata_directory(base: &[u8], pointer: &[u8]) -> Result<(OwnedFd, Vec<u8>)> {
+    let path = paths::normpath(&paths::join(base, pointer));
+    // Keep the leaf for the no-follow open; use the same physical parent for
+    // that open, the fd mount destination, and Git's environment.
+    let parent = paths::parent(&path);
+    let parent = std::fs::canonicalize(paths::os(&parent)).at(&parent)?;
+    let path = paths::join(&parent.into_os_string().into_vec(), &paths::name(&path));
+    let fd = open_directory_at(None, &path)?;
+    Ok((fd, path))
+}
+
 /// A small regular file inside an open directory, never following a link;
 /// `None` when it doesn't exist.
 pub fn read_at(dir: &OwnedFd, name: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
@@ -481,11 +493,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
                     "Could not find the repository's Git directory. Open it in lazygit.",
                 ));
             };
-            let git_path = paths::normalize(&paths::normpath(&paths::join(
-                repo,
-                &pystr::strip_bytes(rest),
-            )));
-            let fd = open_directory_at(None, &git_path)?;
+            let (fd, git_path) = metadata_directory(repo, &pystr::strip_bytes(rest))?;
             extra.push((Arc::from(pointer), paths::join(repo, b".git")));
             (fd, git_path)
         }
@@ -495,12 +503,9 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     opened.push((git_dir.clone(), git_path.clone()));
     let mut common_path = git_path.clone();
     if let Some(commondir) = read_at(&git_dir, b"commondir", crate::git::MAX_METADATA_BYTES)? {
-        common_path = paths::normalize(&paths::normpath(&paths::join(
-            &git_path,
-            pystr::strip_ascii(&commondir),
-        )));
-        let common = Arc::new(open_directory_at(None, &common_path)?);
-        opened.push((common, common_path.clone()));
+        let (common, path) = metadata_directory(&git_path, pystr::strip_ascii(&commondir))?;
+        common_path = path;
+        opened.push((Arc::new(common), common_path.clone()));
         extra.push((Arc::from(commondir), paths::join(&git_path, b"commondir")));
     }
     let identity = combined_identity(

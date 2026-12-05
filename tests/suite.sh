@@ -32,9 +32,15 @@ if ((ci)) && [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github
   probe=(/usr/bin/bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc -- /usr/bin/true)
   if ! "${probe[@]}"; then
     sudo -n apt-get update || exit 1
-    sudo -n apt-get install -y --no-install-recommends bubblewrap apparmor-profiles || exit 1
+    sudo -n apt-get install -y --no-install-recommends bubblewrap || exit 1
     if ! "${probe[@]}"; then
-      sudo -n apparmor_parser --add /usr/share/apparmor/extra-profiles/bwrap-userns-restrict || exit 1
+      (
+        profile_dir=$(mktemp -d "${RUNNER_TEMP:?}/bwrap-profile.XXXXXXXX") || exit 1
+        cd "$profile_dir" || exit 1
+        apt-get download apparmor-profiles || exit 1
+        dpkg-deb --extract ./apparmor-profiles_*.deb . || exit 1
+        sudo -n apparmor_parser --add ./usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      ) || exit 1
       "${probe[@]}" || exit 1
     fi
   fi
