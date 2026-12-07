@@ -156,21 +156,21 @@ pub fn skips_directory(errno: i32) -> bool {
 
 /// Streams a directory's entries; `visit(name, is_dir_not_link, is_link)`.
 /// An error that [`skips_directory`] ends the listing.
-pub fn scan_dir(
+pub fn scan_dir<E: From<Error>>(
     path: &[u8],
     budget: &mut ScanBudget,
-    mut visit: impl FnMut(&[u8], bool, bool) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(&[u8], bool, bool) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     let entries = match std::fs::read_dir(paths::os(path)) {
         Ok(entries) => entries,
         Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
-        Err(error) => return Err(Error::os(error, Some(path))),
+        Err(error) => return Err(Error::os(error, Some(path)).into()),
     };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
-            Err(error) => return Err(Error::os(error, Some(path))),
+            Err(error) => return Err(Error::os(error, Some(path)).into()),
         };
         budget.check()?;
         let kind = entry.file_type().ok();
@@ -247,7 +247,7 @@ fn visit(
     }
     // Respect each configured depth and avoid dependencies and symlink cycles.
     let mut subdirectories = Vec::new();
-    scan_dir(path, budget, |name, is_dir, is_link| {
+    scan_dir::<Error>(path, budget, |name, is_dir, is_link| {
         if name.starts_with(b".") || name == b"node_modules" || is_link {
             return Ok(());
         }
@@ -1088,7 +1088,7 @@ mod tests {
         }
         let mut budget = ScanBudget::with(10);
         let mut seen = 0;
-        let result = scan_dir(paths::bytes(&dir), &mut budget, |_, _, _| {
+        let result = scan_dir::<Error>(paths::bytes(&dir), &mut budget, |_, _, _| {
             seen += 1;
             Ok(())
         });
@@ -1097,13 +1097,13 @@ mod tests {
         // A directory that vanished meanwhile is no error, nor is one whose
         // path is too long to open.
         assert!(
-            scan_dir(b"/nonexistent/foamy", &mut ScanBudget::new(), |_, _, _| Ok(
+            scan_dir::<Error>(b"/nonexistent/foamy", &mut ScanBudget::new(), |_, _, _| Ok(
                 ()
             ))
             .is_ok()
         );
         let deep = [&b"/"[..], &[b'd'; 4096]].concat();
-        assert!(scan_dir(&deep, &mut ScanBudget::new(), |_, _, _| Ok(())).is_ok());
+        assert!(scan_dir::<Error>(&deep, &mut ScanBudget::new(), |_, _, _| Ok(())).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

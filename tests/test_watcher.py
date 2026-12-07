@@ -757,6 +757,34 @@ class WatcherTest(HelperTest):
         (self.root / "removed").rename(repo)
         self.assertEqual(self.changed()["repoCount"], 2)
 
+    def test_replacing_a_watched_tree_reports_later_edits_in_its_new_directories(self):
+        repo = self.repository("one")
+        tree = repo / "tree"
+        (tree / "nested").mkdir(parents=True)
+        replacement = self.root / "replacement"
+        (replacement / "nested").mkdir(parents=True)
+        self.assertEqual(self.start()["totals"]["dirtyRepos"], 0)
+        tree.rename(self.root / "old-tree")
+        replacement.rename(tree)
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 0)
+        (tree / "nested/file").write_text("new")
+        self.assertEqual(self.monitor.settled(timeout=6)["totals"]["dirtyRepos"], 1)
+        (tree / "nested/file").unlink()
+        self.assertEqual(self.monitor.settled(timeout=6)["totals"]["dirtyRepos"], 0)
+
+    def test_replacing_a_discovery_directory_updates_the_same_repository_path(self):
+        self.repository("group/one")
+        replacement = self.root / "replacement"
+        repo = self.init_repo(replacement / "one", files={"new/file": "clean"})
+        (repo / "new/file").write_text("dirty")
+        self.assertEqual(self.start()["totals"]["dirtyRepos"], 0)
+        group = self.projects / "group"
+        group.rename(self.root / "old-group")
+        replacement.rename(group)
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 1)
+        (group / "one/new/file").write_text("clean")
+        self.assertEqual(self.monitor.settled(timeout=6)["totals"]["dirtyRepos"], 0)
+
     def test_missing_root_appears_later_and_depth_is_respected(self):
         missing = self.projects / "missing"
         self.start([{"path": str(missing), "depth": 1}])

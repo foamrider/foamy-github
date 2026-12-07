@@ -6,6 +6,6 @@ crate native
 binary foamy-github-helper
 toolchain 1.99.1
 kit 0.18.1
-source 3de451aa60938426ca8b9c01a6f79e4d60166cf5e4336de5e3122c305e02f270
-9c79394532f1f674796b0ffdb4239d0bcc08c0232e14fd2ffdad106b39870064  bin/aarch64/foamy-github-helper
-f05be7b7783979d83be75db28972e1637c80b0ada586214dc67b7b9d83dd1d94  bin/x86_64/foamy-github-helper
+source f84a1c1d6c9ea0ccfc9045bdd25e474e822fb1c5b32fe5074027f451d748e217
+4baac8e0b7dee193541841ffbce635772d285f4fa3870f8314122bb563200cac  bin/aarch64/foamy-github-helper
+83610b1efc81ee5c6440d4c084d75ed8aac043c6b1a4fe336ca58824c35cce88  bin/x86_64/foamy-github-helper

@@ -18,7 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -55,6 +56,10 @@ const IGNORED: u32 = 0x8000;
 const ISDIR: u32 = 0x4000_0000;
 const TOPOLOGY: u32 = MOVED_FROM | MOVED_TO | CREATE | DELETE | DELETE_SELF | MOVE_SELF;
 const MASK: u32 = MODIFY | ATTRIB | CLOSE_WRITE | TOPOLOGY;
+
+fn directory_moved(mask: u32) -> bool {
+    mask & MOVE_SELF != 0 || (mask & ISDIR != 0 && mask & (MOVED_FROM | MOVED_TO) != 0)
+}
 
 fn watch_limit() -> Error {
     Error::inspection(
@@ -123,14 +128,21 @@ impl Coverage {
     }
 }
 
-/// One inotify instance and its watches (watch descriptor → path).
-pub struct Inotify {
-    fd: OwnedFd,
-    paths: HashMap<i32, Vec<u8>>,
+/// Linux gives all names for the same directory one watch descriptor.
+struct Registration {
+    identity: (u64, u64),
+    paths: Vec<Vec<u8>>,
 }
 
-/// An event: the watched directory (if still known), the entry name, the mask.
-pub type Event = (Option<Vec<u8>>, Vec<u8>, u32);
+/// One inotify instance and its installed watches.
+pub struct Inotify {
+    fd: OwnedFd,
+    watches: HashMap<i32, Registration>,
+    recheck_paths: bool,
+}
+
+/// A kernel event: its watch descriptor, entry name and mask.
+pub type Event = (i32, Vec<u8>, u32);
 
 impl Inotify {
     pub fn new() -> Result<Inotify> {
@@ -145,7 +157,8 @@ impl Inotify {
         })?;
         Ok(Inotify {
             fd,
-            paths: HashMap::new(),
+            watches: HashMap::new(),
+            recheck_paths: false,
         })
     }
 
@@ -155,20 +168,82 @@ impl Inotify {
 
     /// Watches exactly `paths` (adding and removing watches).
     pub fn reconcile(&mut self, wanted: &BTreeSet<Vec<u8>>, limit: usize) -> Result<()> {
-        if wanted.len() > limit {
+        let mut missing: BTreeSet<_> = wanted.iter().collect();
+        // Children of a moved directory get no MOVE_SELF of their own.
+        // Check retained names after a move before allocating new watches.
+        for watch in self.watches.values_mut() {
+            for i in (0..watch.paths.len()).rev() {
+                let path = &watch.paths[i];
+                let keep = if !wanted.contains(path) {
+                    false
+                } else if self.recheck_paths {
+                    match std::fs::symlink_metadata(paths::os(path)) {
+                        Ok(meta) => (meta.dev(), meta.ino()) == watch.identity,
+                        Err(e) if e.raw_os_error().is_some_and(status::skips_directory) => false,
+                        Err(e) => return Err(Error::os(e, Some(path))),
+                    }
+                } else {
+                    true
+                };
+                if keep {
+                    missing.remove(path);
+                } else {
+                    watch.paths.swap_remove(i);
+                }
+            }
+        }
+        self.recheck_paths = false;
+        for (wd, _) in self.watches.extract_if(|_, watch| watch.paths.is_empty()) {
+            // Linux may already have removed a deleted directory's watch.
+            match inotify::remove_watch(&self.fd, wd) {
+                Ok(()) | Err(Errno::INVAL) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+        if self.watches.len() > limit {
             return Err(watch_limit());
         }
-        let existing: HashSet<Vec<u8>> = self.paths.values().cloned().collect();
-        for path in wanted.iter().filter(|path| !existing.contains(*path)) {
-            let flags =
-                WatchFlags::from_bits_retain(MASK) | WatchFlags::ONLYDIR | WatchFlags::DONT_FOLLOW;
-            match inotify::add_watch(&self.fd, paths::os(path), flags) {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut installed: HashMap<_, _> = self
+            .watches
+            .iter()
+            .map(|(&wd, w)| (w.identity, wd))
+            .collect();
+        for path in missing {
+            // Pin the leaf so the identity charged to the limit and the inode
+            // given to inotify agree even during a concurrent replacement.
+            let directory = match open_directory_at(None, path) {
+                Ok(directory) => directory,
+                Err(e) if e.errno().is_some_and(status::skips_directory) => continue,
+                Err(e) => return Err(e),
+            };
+            let stat = fstat(&directory)?;
+            let identity = (stat.st_dev, stat.st_ino);
+            if let Some(watch) = installed
+                .get(&identity)
+                .and_then(|wd| self.watches.get_mut(wd))
+            {
+                watch.paths.push(path.clone());
+                continue;
+            }
+            if self.watches.len() >= limit {
+                return Err(watch_limit());
+            }
+            let target = format!("/proc/self/fd/{}", directory.as_raw_fd());
+            let flags = WatchFlags::from_bits_retain(MASK) | WatchFlags::ONLYDIR;
+            match inotify::add_watch(&self.fd, target.as_str(), flags) {
                 Ok(wd) => {
-                    self.paths.insert(wd, path.clone());
+                    installed.insert(identity, wd);
+                    self.watches.insert(
+                        wd,
+                        Registration {
+                            identity,
+                            paths: vec![path.clone()],
+                        },
+                    );
                 }
-                // A concurrent move/delete is covered by its parent watch and
-                // next batch; any other error that skips a directory in a
-                // scan skips its watch too.
                 Err(errno) if status::skips_directory(errno.raw_os_error()) => continue,
                 Err(errno) => {
                     let code = errno.raw_os_error();
@@ -181,15 +256,17 @@ impl Inotify {
                 }
             }
         }
-        let stale: Vec<i32> = self
-            .paths
-            .iter()
-            .filter(|(_, path)| !wanted.contains(*path))
-            .map(|(wd, _)| *wd)
-            .collect();
-        for wd in stale {
-            let _ = inotify::remove_watch(&self.fd, wd);
-            self.paths.remove(&wd);
+        // Keep the planned-path bound for skipped directories. Only proven
+        // aliases can share a slot, even when some watches could not be installed.
+        if wanted.len() > limit {
+            let aliases: usize = self
+                .watches
+                .values()
+                .map(|watch| watch.paths.len() - 1)
+                .sum();
+            if wanted.len() - aliases > limit {
+                return Err(watch_limit());
+            }
         }
         Ok(())
     }
@@ -206,12 +283,12 @@ impl Inotify {
                 Err(Errno::INTR) => continue,
                 Err(errno) => return Err(errno.into()),
             };
-            self.parse(&buffer[..n], &mut events);
+            Self::parse(&buffer[..n], &mut events);
         }
         Ok(events)
     }
 
-    fn parse(&mut self, data: &[u8], events: &mut Vec<Event>) {
+    fn parse(data: &[u8], events: &mut Vec<Event>) {
         let mut offset = 0;
         while offset + 16 <= data.len() {
             let field = |at: usize| {
@@ -227,11 +304,7 @@ impl Inotify {
             let raw = &data[offset..end];
             let name = raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())].to_vec();
             offset = end;
-            let path = self.paths.get(&wd).cloned();
-            if mask & IGNORED != 0 {
-                self.paths.remove(&wd);
-            }
-            events.push((path, name, mask));
+            events.push((wd, name, mask));
         }
     }
 }
@@ -362,6 +435,7 @@ fn plan(
             plan.indirect_input |= config;
         }
     }
+    found.append(&mut plan.directories);
     for path in &git_dirs {
         walk(
             path,
@@ -373,10 +447,7 @@ fn plan(
             limit,
         )?;
     }
-    plan.directories.extend(found);
-    if plan.directories.len() > limit {
-        return Err(Stop::Over);
-    }
+    plan.directories = found;
     Ok(plan)
 }
 
@@ -518,7 +589,11 @@ impl WatchPlan {
             if !metadata && !worktree.contains(&path) {
                 break;
             }
-            if metadata && self.directories.insert(path.clone()) && self.directories.len() > limit {
+            if metadata
+                && !worktree.contains(&path)
+                && self.directories.insert(path.clone())
+                && worktree.len() + self.directories.len() > limit
+            {
                 return Err(Stop::Over);
             }
             path = paths::join(&path, name);
@@ -639,12 +714,9 @@ fn walk(
                 Err(error) => return Err(Error::os(error, Some(&head)).into()),
             }
         }
-        // Stop at the first directory over the limit: nothing more is queued,
-        // and the count is reported after this listing, apart from its errors.
-        let mut over = false;
         // Deleted, replaced or unreadable since it was queued: its parent's
         // watch reports the change (scan_dir skips it).
-        status::scan_dir(&path, budget, |name, is_dir, is_link| {
+        status::scan_dir::<Stop>(&path, budget, |name, is_dir, is_link| {
             if matches!(tree, Tree::Worktree) && name == b".git" {
                 if !coverage.full && path != base && !is_dir {
                     if is_link {
@@ -655,7 +727,7 @@ fn walk(
                 }
                 return Ok(());
             }
-            if !is_dir || over {
+            if !is_dir {
                 return Ok(());
             }
             let child_tree = match (tree, name) {
@@ -670,16 +742,13 @@ fn walk(
             let child = paths::join(&path, name);
             if !matches!(tree, Tree::Worktree) || !ignored.contains(&child) {
                 found.insert(child.clone());
-                over = found.len() > limit;
-                if !over {
-                    pending.push((child, child_tree));
+                if found.len() > limit {
+                    return Err(Stop::Over);
                 }
+                pending.push((child, child_tree));
             }
             Ok(())
         })?;
-        if over {
-            return Err(Stop::Over);
-        }
     }
     Ok(())
 }
@@ -734,7 +803,7 @@ fn visit(
         return Ok(());
     }
     let mut subdirectories = Vec::new();
-    status::scan_dir(path, budget, |name, is_dir, _| {
+    status::scan_dir::<Error>(path, budget, |name, is_dir, _| {
         if is_dir && !name.starts_with(b".") && name != b"node_modules" {
             subdirectories.push(paths::join(path, name));
         }
@@ -873,6 +942,7 @@ impl Watcher {
 
     fn refresh(&mut self, mut changes: Changes, request: Option<Request>) -> Result<Json> {
         if request == Some(Request::Refresh) {
+            self.notify.recheck_paths = true;
             changes.dirty.extend(self.repositories.keys().cloned());
             changes.rebuild.extend(self.repositories.keys().cloned());
             changes.discover = true;
@@ -995,7 +1065,7 @@ impl Watcher {
             "watchUsage",
             Json::Obj(
                 Obj::new()
-                    .with("used", self.notify.paths.len())
+                    .with("used", self.notify.watches.len())
                     .with("limit", self.limits.total),
             ),
         );
@@ -1014,7 +1084,7 @@ impl Watcher {
     /// Folds a batch of events into `changes`.
     pub fn changes(&mut self, events: Vec<Event>) -> Result<Changes> {
         let mut changes = Changes::default();
-        for (path, name, mask) in events {
+        for (wd, name, mask) in events {
             if mask & OVERFLOW != 0 {
                 // Lost events can include directory replacements: recreate every watch.
                 self.notify = Inotify::new()?;
@@ -1025,55 +1095,79 @@ impl Watcher {
                     discover: true,
                 });
             }
-            let Some(path) = path else {
+            let Some(watch) = self.notify.watches.get(&wd) else {
                 continue;
             };
-            if name.ends_with(b".lock") && path.split(|&b| b == b'/').any(|part| part == b".git") {
-                continue;
+            for path in &watch.paths {
+                self.record_change(&mut changes, path, &name, mask);
             }
-            if let Some(owners) = self.owners.get(&path) {
-                let topology = (mask & ISDIR != 0 && mask & TOPOLOGY != 0)
-                    || mask & (DELETE_SELF | MOVE_SELF | IGNORED) != 0
-                    || REBUILD_NAMES.contains(&name.as_slice())
-                    || status::LFS_FILES.contains(&name.as_slice());
-                let file = paths::join(&path, &name);
-                // A reftable worktree stores HEAD in its table, not a loose file.
-                let head_event =
-                    name == b"HEAD" || (name == b"tables.list" && path.ends_with(b"/reftable"));
-                for repo in owners {
-                    changes.dirty.insert(repo.clone());
-                    // A private metadata file can change Git's effective
-                    // config or ignore rules, including by atomic replacement.
-                    if topology
-                        || self
-                            .plans
-                            .get(repo)
-                            .and_then(Coverage::live)
-                            .is_some_and(|plan| {
-                                plan.indirect_input
-                                    || plan.inputs.contains(&file)
-                                    || (plan.on_branch && head_event)
-                            })
+            if directory_moved(mask) {
+                self.notify.recheck_paths = true;
+            }
+            if mask & IGNORED != 0 {
+                self.notify.watches.remove(&wd);
+            }
+        }
+        Ok(changes)
+    }
+
+    fn record_change(&self, changes: &mut Changes, path: &[u8], name: &[u8], mask: u32) {
+        if name.ends_with(b".lock") && path.split(|&b| b == b'/').any(|part| part == b".git") {
+            return;
+        }
+        if let Some(owners) = self.owners.get(path) {
+            let topology = (mask & ISDIR != 0 && mask & TOPOLOGY != 0)
+                || mask & (DELETE_SELF | MOVE_SELF | IGNORED) != 0
+                || REBUILD_NAMES.contains(&name)
+                || status::LFS_FILES.contains(&name);
+            let file = paths::join(path, name);
+            // A reftable worktree stores HEAD in its table, not a loose file.
+            let head_event =
+                name == b"HEAD" || (name == b"tables.list" && path.ends_with(b"/reftable"));
+            for repo in owners {
+                changes.dirty.insert(repo.clone());
+                // A private metadata file can change Git's effective
+                // config or ignore rules, including by atomic replacement.
+                if topology
+                    || self
+                        .plans
+                        .get(repo)
+                        .and_then(Coverage::live)
+                        .is_some_and(|plan| {
+                            plan.indirect_input
+                                || plan.inputs.contains(&file)
+                                || (plan.on_branch && head_event)
+                        })
+                {
+                    changes.rebuild.insert(repo.clone());
+                }
+            }
+        }
+        if self.discovery.contains(path) && mask & (TOPOLOGY | IGNORED) != 0 {
+            let changed = if name.is_empty() {
+                path.to_vec()
+            } else {
+                paths::join(path, name)
+            };
+            // Ancestor watches also see unrelated siblings; only rediscover configured roots.
+            if self.roots.iter().any(|root| {
+                paths::is_relative_to(&changed, root) || paths::is_relative_to(root, &changed)
+            }) {
+                changes.discover = true;
+                // Discovery can find the same repository names under a replaced
+                // ancestor. Their cached rows and plans belonged to the old tree.
+                if directory_moved(mask) {
+                    for repo in self
+                        .repositories
+                        .keys()
+                        .filter(|repo| paths::os(repo).starts_with(paths::os(&changed)))
                     {
+                        changes.dirty.insert(repo.clone());
                         changes.rebuild.insert(repo.clone());
                     }
                 }
             }
-            if self.discovery.contains(&path) && mask & (TOPOLOGY | IGNORED) != 0 {
-                let changed = if name.is_empty() {
-                    path.clone()
-                } else {
-                    paths::join(&path, &name)
-                };
-                // Ancestor watches also see unrelated siblings; only rediscover configured roots.
-                if self.roots.iter().any(|root| {
-                    paths::is_relative_to(&changed, root) || paths::is_relative_to(root, &changed)
-                }) {
-                    changes.discover = true;
-                }
-            }
         }
-        Ok(changes)
     }
 
     /// Streams the first status, then one per batch of changes, until stdin ends.
@@ -1177,25 +1271,26 @@ mod tests {
 
     #[test]
     fn events_parse_and_ignored_forgets_the_watch() {
-        let mut notify = Inotify::new().unwrap();
-        notify.paths.insert(1, b"/w".to_vec());
+        let dir = crate::pin::test_directory("foamy-github-events-");
+        let names = BTreeSet::from([paths::bytes(&dir).to_vec()]);
+        let mut watcher = Watcher::new(Vec::new(), Trust::default(), Limits::default()).unwrap();
+        watcher.notify.reconcile(&names, 1).unwrap();
+        watcher
+            .owners
+            .insert(paths::bytes(&dir).to_vec(), names.clone());
+        let wd = *watcher.notify.watches.keys().next().unwrap();
         let mut events = Vec::new();
-        let data = [
-            event(1, MODIFY, b"file.txt"),
-            event(1, IGNORED, b""),
-            event(1, MODIFY, b"x"),
-        ]
-        .concat();
-        notify.parse(&data, &mut events);
-        assert_eq!(
-            events[0],
-            (Some(b"/w".to_vec()), b"file.txt".to_vec(), MODIFY)
+        Inotify::parse(
+            &[event(wd, MODIFY, b"file.txt"), event(wd, IGNORED, b"")].concat(),
+            &mut events,
         );
-        assert_eq!(events[1].0, Some(b"/w".to_vec()));
+        assert_eq!(events[0], (wd, b"file.txt".to_vec(), MODIFY));
+        assert_eq!(watcher.changes(events).unwrap().rebuild, names);
         assert_eq!(
-            events[2].0, None,
-            "after IN_IGNORED the descriptor is unknown"
+            watcher.changes(vec![(wd, b"x".to_vec(), MODIFY)]).unwrap(),
+            Changes::default()
         );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1251,12 +1346,15 @@ mod tests {
             label: b"r".to_vec(),
         };
         watcher.repositories.insert(b"/r".to_vec(), repo);
-        watcher.notify.paths.insert(7, b"/r".to_vec());
-        let changes = watcher.changes(vec![(None, Vec::new(), OVERFLOW)]).unwrap();
+        watcher
+            .notify
+            .reconcile(&BTreeSet::from([b"/tmp".to_vec()]), 1)
+            .unwrap();
+        let changes = watcher.changes(vec![(-1, Vec::new(), OVERFLOW)]).unwrap();
         assert!(changes.discover);
         assert_eq!(changes.dirty, BTreeSet::from([b"/r".to_vec()]));
         assert_eq!(changes.rebuild, changes.dirty);
-        assert!(watcher.notify.paths.is_empty(), "a new inotify instance");
+        assert!(watcher.notify.watches.is_empty(), "a new inotify instance");
     }
 
     #[test]
@@ -1276,32 +1374,15 @@ mod tests {
             BTreeSet::from([b"/p/one".to_vec()]),
         );
         watcher.discovery.insert(b"/p".to_vec());
-        let quiet = watcher
-            .changes(vec![
-                (
-                    Some(b"/p/one/.git".to_vec()),
-                    b"index.lock".to_vec(),
-                    CREATE,
-                ),
-                (Some(b"/p".to_vec()), b"other".to_vec(), CREATE | ISDIR),
-            ])
-            .unwrap();
+        let mut quiet = Changes::default();
+        watcher.record_change(&mut quiet, b"/p/one/.git", b"index.lock", CREATE);
+        watcher.record_change(&mut quiet, b"/p", b"other", CREATE | ISDIR);
         assert_eq!(quiet, Changes::default());
-        let changes = watcher
-            .changes(vec![(
-                Some(b"/p/one/.git".to_vec()),
-                b"config".to_vec(),
-                MODIFY,
-            )])
-            .unwrap();
+        let mut changes = Changes::default();
+        watcher.record_change(&mut changes, b"/p/one/.git", b"config", MODIFY);
         assert_eq!(changes.rebuild, BTreeSet::from([b"/p/one".to_vec()]));
-        let moved = watcher
-            .changes(vec![(
-                Some(b"/p".to_vec()),
-                b"one".to_vec(),
-                MOVED_FROM | ISDIR,
-            )])
-            .unwrap();
+        let mut moved = Changes::default();
+        watcher.record_change(&mut moved, b"/p", b"one", MOVED_FROM | ISDIR);
         assert!(moved.discover);
     }
 
@@ -1325,6 +1406,69 @@ mod tests {
     }
 
     #[test]
+    fn replacement_watches_stay_within_the_limit_even_on_partial_failure() {
+        let dir = crate::pin::test_directory("foamy-github-peak-");
+        for name in ["old-a", "old-b", "new"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink("z-loop", dir.join("z-loop")).unwrap();
+        let wanted = |names: [&str; 2]| {
+            names
+                .map(|name| paths::bytes(&dir.join(name)).to_vec())
+                .into()
+        };
+        let mut notify = Inotify::new().unwrap();
+        notify.reconcile(&wanted(["old-a", "old-b"]), 2).unwrap();
+        // Stop inside the addition phase, after installing "new". Inspect the
+        // kernel's watches while the inotify instance is still open.
+        let error = notify
+            .reconcile(&wanted(["new", "z-loop/child"]), 2)
+            .unwrap_err();
+        assert!(error.to_string().contains("z-loop"), "{error}");
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", notify.fd.as_raw_fd()))
+            .unwrap();
+        assert_eq!(
+            info.lines()
+                .filter(|line| line.starts_with("inotify wd:"))
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_descriptor_reports_edits_to_every_alias_owner() {
+        let dir = crate::pin::test_directory("foamy-github-alias-");
+        let physical = dir.join("real/shared");
+        std::fs::create_dir_all(&physical).unwrap();
+        // A symlinked parent provides two names for one inode without a mount.
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
+        let second = dir.join("alias/shared");
+        let names = BTreeSet::from([
+            paths::bytes(&physical).to_vec(),
+            paths::bytes(&second).to_vec(),
+        ]);
+        let mut watcher = Watcher::new(Vec::new(), Trust::default(), Limits::default()).unwrap();
+        for name in &names {
+            watcher
+                .owners
+                .insert(name.clone(), BTreeSet::from([name.clone()]));
+        }
+        watcher.notify.reconcile(&names, 1).unwrap();
+        std::fs::write(physical.join("file"), b"change").unwrap();
+        let edits = watcher.notify.read().unwrap();
+        assert_eq!(watcher.changes(edits).unwrap().dirty, names);
+        watcher.notify.reconcile(&names, 1).unwrap();
+        assert_eq!(watcher.notify.watches.len(), 1);
+        let remaining = BTreeSet::from([paths::bytes(&second).to_vec()]);
+        watcher.notify.reconcile(&remaining, 1).unwrap();
+        std::fs::write(second.join("file"), b"next").unwrap();
+        let edits = watcher.notify.read().unwrap();
+        assert_eq!(watcher.changes(edits).unwrap().dirty, remaining);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn overlapping_worktree_and_git_walks_count_each_directory_once() {
         let dir = crate::pin::test_directory("foamy-github-overlap-");
         let metadata = dir.join("repo-data");
@@ -1344,6 +1488,24 @@ mod tests {
         }
         assert_eq!(found.len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_inputs_count_against_the_worktree_limit_before_further_scanning() {
+        let dir = crate::pin::test_directory("foamy-github-metadata-limit-");
+        let metadata = dir.join(".git");
+        std::fs::create_dir_all(metadata.join("info")).unwrap();
+        let worktree = BTreeSet::from([paths::bytes(&dir).to_vec()]);
+        let result = WatchPlan::default().watch_input(
+            paths::bytes(&metadata),
+            paths::bytes(&metadata.join("info/exclude")),
+            true,
+            &worktree,
+            &mut ScanBudget::with(1),
+            1,
+        );
+        assert!(matches!(result, Err(Stop::Over)), "{result:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1386,7 +1548,8 @@ mod tests {
             Tree::Worktree,
             &HashSet::new(),
             &mut found,
-            &mut ScanBudget::new(),
+            // One check for the root, then forty children take the count to 41.
+            &mut ScanBudget::with(41),
             &mut MetadataCoverage::default(),
             40,
         )
