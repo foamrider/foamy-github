@@ -78,7 +78,7 @@ Open **Advanced** for live monitoring and the local and remote update intervals.
 | Watch at most | 8,192 | Maximum directory watches across all repositories. Choose 16,384 for a larger collection |
 | Skip large repositories | off | Use timed refresh for a repository above its own directory threshold, even when the total limit has room |
 | Skip repositories above | 4,096 | Applies when skipping large repositories. Repositories at the threshold still get live updates |
-| Refresh every | 30 seconds | Interval for repositories without live updates. **Off** disables timed local checks. Manual refresh remains available |
+| Refresh every | 30 seconds | Interval for repositories without live updates. **Off** disables timed local checks. A manual refresh or a completed remote fetch still checks local status |
 | Fetch remotes every | 15 minutes | Background `git fetch` of every repository |
 | Trusted repositories | none | Opens a searchable list of Git LFS repositories and saved approvals. See [Per-repository trust](#per-repository-trust) |
 
@@ -328,7 +328,7 @@ seen.
   approval, marked "not found" (its checkout is missing, offline or
   replaced), each with a toggle. The info button next to **How trust works** opens the full explanation. A toggle turns trust on only for an LFS repository; for
   the others it only removes trust (the next Pull all asks again). The
-  section is hidden when there is nothing to list.
+  page shows an empty state when there is nothing to list.
 
 Keep `repositoryFolders` in `shell.json` to share folder choices across machines.
 If its format is invalid, Settings shows an error and locks the folder editor
@@ -352,9 +352,10 @@ identity of its worktree, Git directory and any separate common directory.
 On Btrfs each directory is identified by filesystem UUID, subvolume ID,
 inode and birth time. The kernel can assign a different device number
 after a reboot. Other filesystems keep the device, inode and birth time.
-On upgrade, an approval moves to the new identity only when its entire
-previous identity still matches the checkout. An older approval whose
-device already changed needs fresh approval. A moved or renamed repository
+A Btrfs approval saved with only a device number, inode and birth time needs
+fresh approval because the old record cannot identify the original subvolume.
+Existing private entries remain available to revoke. On other filesystems,
+approvals continue to match the same device, inode and birth time. A moved or renamed repository
 is untrusted again, and so is a different repository at the same path (deleted and
 re-cloned, or swapped in). It shows the LFS button again. On a filesystem
 without a birth time (`statx` reports none), device and inode alone could be

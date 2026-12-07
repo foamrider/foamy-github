@@ -147,41 +147,34 @@ fn missing(errno: Option<i32>) -> bool {
     )
 }
 
-fn verified_identity((path, id): &Entry, upgrade: bool) -> Result<Option<String>, Failure> {
+fn matches_checkout((path, id): &Entry) -> Result<bool, Failure> {
     let canonical = match std::fs::canonicalize(paths::os(path)) {
         Ok(value) => value,
         // A shared entry can be below another account's private home.
         Err(error)
             if error.kind() == ErrorKind::PermissionDenied || missing(error.raw_os_error()) =>
         {
-            return Ok(None);
+            return Ok(false);
         }
         Err(error) => return Err(Failure::coded("INSPECTION_FAILED", error.to_string())),
     };
     if canonical != paths::os(path) {
-        return Ok(None);
+        return Ok(false);
     }
     match pin::pin_readonly(path) {
-        Ok(Some(pin)) => {
-            let matches = pin.identity == *id
-                || (upgrade
-                    && !pin.identity.is_empty()
-                    && pin
-                        .matches_legacy(id)
-                        .map_err(|e| Failure::coded("INSPECTION_FAILED", e.to_string()))?);
-            Ok(matches.then_some(pin.identity))
-        }
+        // A device-only Btrfs approval cannot establish the original subvolume.
+        Ok(Some(pin)) => Ok(pin.identity == *id),
         Ok(None) => Err(Failure::coded(
             "UNVERIFIED",
             "Cannot verify a local checkout",
         )),
-        Err(e) if missing(e.errno()) || e.is_inspection() => Ok(None),
+        Err(e) if missing(e.errno()) || e.is_inspection() => Ok(false),
         Err(e)
             if matches!(e.errno(), Some(libc::EACCES | libc::EPERM))
                 && std::fs::metadata(&canonical)
                     .is_ok_and(|meta| meta.uid() != rustix::process::geteuid().as_raw()) =>
         {
-            Ok(None)
+            Ok(false)
         }
         Err(e) => Err(Failure::coded("INSPECTION_FAILED", e.to_string())),
     }
@@ -191,7 +184,7 @@ struct Store {
     _lock: FileLock,
     file: PathBuf,
     marker: PathBuf,
-    version: Option<Vec<u8>>,
+    migrated: bool,
     current: Option<Vec<Entry>>,
 }
 
@@ -203,9 +196,9 @@ impl Store {
         let file = dir.join("trusted-repositories.json");
         let marker = dir.join("trust-migration-v1");
         let invalid_marker = || Failure::coded("INVALID_STATE", "Invalid trust migration marker");
-        let version = match read_private(&marker, MARKER.len() as u64) {
-            Ok(None) => None,
-            Ok(Some(bytes)) if bytes == MARKER || bytes == DEVICE_MARKER => Some(bytes),
+        let migrated = match read_private(&marker, MARKER.len() as u64) {
+            Ok(None) => false,
+            Ok(Some(bytes)) if bytes == MARKER || bytes == DEVICE_MARKER => true,
             Ok(Some(_)) => return Err(invalid_marker()),
             Err(e) if foamy_helper::io::is_over_limit(&e) => return Err(invalid_marker()),
             Err(e) => return Err(e.into()),
@@ -215,7 +208,7 @@ impl Store {
                 Some(&json::parse(&bytes).map_err(|_| invalid())?),
                 false,
             )?),
-            None if version.is_some() => {
+            None if migrated => {
                 return Err(Failure::coded(
                     "MISSING_STATE",
                     "Local trust file is missing after migration",
@@ -227,7 +220,7 @@ impl Store {
             _lock: lock,
             file,
             marker,
-            version,
+            migrated,
             current,
         })
     }
@@ -306,16 +299,13 @@ pub fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
         return Err(invalid());
     };
     let store = Store::open()?;
-    let mut next = match (op.as_slice(), store.current.as_ref()) {
+    let next = match (op.as_slice(), store.current.as_ref()) {
         (b"read" | b"init", Some(rows)) => rows.clone(),
         (b"init", None) => {
             let mut imported = Vec::new();
             for entry in entries(request.get("entries"), true)? {
-                if let Some(id) = verified_identity(&entry, true)? {
-                    let approved = (entry.0, id);
-                    if !imported.contains(&approved) {
-                        imported.push(approved);
-                    }
+                if matches_checkout(&entry)? {
+                    imported.push(entry);
                 }
             }
             imported
@@ -329,7 +319,7 @@ pub fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
             }
             let wanted = entries(request.get("entries"), false)?;
             for entry in &wanted {
-                if !current.contains(entry) && verified_identity(entry, false)?.is_none() {
+                if !current.contains(entry) && !matches_checkout(entry)? {
                     return Err(Failure::coded(
                         "UNVERIFIED",
                         "Repository changed; refresh and try again",
@@ -341,25 +331,6 @@ pub fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
         (b"update" | b"read", None) => return Err(uninitialized()),
         _ => return Err(Failure::coded("INVALID_REQUEST", "Unknown trust operation")),
     };
-    // Upgrade the private store once. Retain unmatched approvals so the
-    // user can still revoke them. Never match across different device numbers.
-    let mut marker = MARKER;
-    if store.version.as_deref() != Some(MARKER) && store.current.is_some() {
-        for entry in &mut next {
-            match verified_identity(entry, true) {
-                Ok(Some(id)) => entry.1 = id,
-                Ok(None) => {}
-                // A private grant remains revocable when inspection is offline.
-                // Keep its exact pin and retry the upgrade on a later read.
-                Err(error) => {
-                    if marker == MARKER {
-                        eprintln!("Local trust upgrade deferred ({})", error.code);
-                    }
-                    marker = DEVICE_MARKER;
-                }
-            }
-        }
-    }
     let bytes = encoded(&next);
     if store.current.as_ref() != Some(&next) {
         if bytes.len() as u64 > FILE_LIMIT {
@@ -369,8 +340,8 @@ pub fn run(args: &[OsString]) -> Result<Vec<u8>, Failure> {
     }
     // If the first save stopped between the writes, finish the marker
     // without importing again, even if the saved file is empty.
-    if store.version.as_deref() != Some(marker) {
-        write_atomic(&store.marker, marker, 0o600)?;
+    if !store.migrated {
+        write_atomic(&store.marker, MARKER, 0o600)?;
     }
     Ok(bytes)
 }

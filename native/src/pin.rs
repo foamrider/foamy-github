@@ -293,15 +293,14 @@ fn btrfs_uuid(fd: &OwnedFd) -> std::io::Result<u128> {
 // inode numbers and birth times can be identical in another snapshot.
 const SUBVOL: u32 = 0x8000;
 
-fn directory_identity(fd: &OwnedFd, legacy: bool) -> Result<String> {
+fn directory_identity(fd: &OwnedFd) -> Result<String> {
     let flags = StatxFlags::BTIME | StatxFlags::INO | StatxFlags::from_bits_retain(SUBVOL);
     let stat = match rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, flags) {
         Ok(stat) => stat,
         Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => return Ok(String::new()),
         Err(error) => return Err(error.into()),
     };
-    let uuid = if !legacy
-        && i128::from(rustix::fs::fstatfs(fd)?.f_type) == i128::from(libc::BTRFS_SUPER_MAGIC)
+    let uuid = if i128::from(rustix::fs::fstatfs(fd)?.f_type) == i128::from(libc::BTRFS_SUPER_MAGIC)
     {
         match btrfs_uuid(fd) {
             Ok(uuid) => Some(uuid),
@@ -533,7 +532,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     let identity = combined_identity(
         opened
             .iter()
-            .map(|(fd, _)| directory_identity(fd, false))
+            .map(|(fd, _)| directory_identity(fd))
             .collect::<Result<Vec<_>>>()?,
     );
     let env = vec![
@@ -553,17 +552,6 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
 }
 
 impl Pin {
-    /// Only migration compares the old device-based identity. Both forms
-    /// describe the same open directories, even if their paths are replaced.
-    pub fn matches_legacy(&self, identity: &str) -> Result<bool> {
-        let parts = self
-            .binds
-            .iter()
-            .map(|(fd, _)| directory_identity(fd, true))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(combined_identity(parts) == identity)
-    }
-
     /// Overlay config in the exact directories bwrap will mount. A writable
     /// common directory allows bwrap to create the main config mountpoint.
     pub fn with_config(&self, data: Vec<u8>) -> Result<Pin> {
