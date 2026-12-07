@@ -1,6 +1,8 @@
 """The watcher streams status after filesystem changes (black-box)."""
 
+import json
 import os
+from pathlib import Path
 import unittest
 
 from blackbox import HelperTest, git_dir_of, subcommand
@@ -17,8 +19,8 @@ class WatcherTest(HelperTest):
         self.init_repo(path, files={"tracked.txt": "initial\n", ".gitignore": "node_modules/\nbuild/\n"})
         return path
 
-    def start(self, folders=None):
-        self.monitor = self.watch(folders or [{"path": str(self.projects), "depth": 2}])
+    def start(self, folders=None, limits=()):
+        self.monitor = self.watch(folders or [{"path": str(self.projects), "depth": 2}], limits=limits)
         payload = self.monitor.line(30)
         # Cache creation beside a configured root can wake its ancestor watch, but
         # must not schedule another status scan.
@@ -31,6 +33,212 @@ class WatcherTest(HelperTest):
 
     def status_calls(self):
         return {os.fsdecode(git_dir_of(argv)) for argv in self.hook.commands("status")}
+
+    def planned(self):
+        """The repositories whose watch plan was built (each plan lists ignored trees once)."""
+        return [os.fsdecode(git_dir_of(argv)) for argv in self.hook.commands("ls-files")]
+
+    def wide(self, name, count=60, below="wide"):
+        """A repository with `count` more directories below `below` than a plain one."""
+        repo = self.repository(name)
+        for index in range(count):
+            (repo / below / str(index)).mkdir(parents=True)
+        return repo
+
+    # A plain repository watches about ten directories; a wide one sixty more.
+    REPO_LIMIT = ("--repo-watch-limit", "40")
+
+    def test_watch_usage_matches_installed_descriptors_as_folders_change(self):
+        limit = 9500
+        # Discovery sees the directory, but inotify needs read permission to install a watch.
+        unreadable = self.projects / "unreadable"
+        unreadable.mkdir(mode=0)
+        self.addCleanup(unreadable.chmod, 0o700)
+        watch = self.watch([{"path": str(self.projects), "depth": 1}], limits=("--watch-limit", str(limit)))
+        fdinfo = Path(f"/proc/{watch.process.pid}/fdinfo")
+
+        def check(payload):
+            used = sum(
+                line.startswith(b"inotify wd:") for fd in fdinfo.iterdir() for line in fd.read_bytes().splitlines()
+            )
+            self.assertEqual(payload.get("watchUsage"), {"used": used, "limit": limit})
+            return used
+
+        original = check(watch.line())
+        self.assertGreater(original, 0)
+        added = self.projects / "new"
+        added.mkdir()
+        self.assertEqual(check(watch.line()), original + 1)
+        added.rmdir()
+        self.assertEqual(check(watch.line()), original)
+
+    def test_repository_over_its_limit_is_reported_and_checked_on_poll_only(self):
+        big, small = self.wide("big"), self.repository("small")
+        self.git_hook()
+        payload = self.start(limits=self.REPO_LIMIT)
+        self.assertEqual(payload["timedRepositories"], [str(big)])
+        self.assertEqual(payload["repoCount"], 2)
+        row = next(row for row in payload["repos"] if row["path"] == str(big))
+        self.assertEqual((row["complete"], row["dirty"], row["error"]), (True, False, ""), row)
+        self.hook.calls.clear()
+        (big / "tracked.txt").write_text("changed\n")
+        (big / "wide/0/new").mkdir()
+        self.assertTrue(self.monitor.quiet(0.8), "a repository over its limit is watched")
+        # Its neighbour is still live, and a live update leaves the large tree alone.
+        (small / "tracked.txt").write_text("changed\n")
+        payload = self.changed()
+        self.assertEqual(self.status_calls(), {str(small)})
+        self.assertEqual(self.planned(), [])
+        self.assertEqual(payload["totals"]["dirtyRepos"], 1)
+        self.assertEqual(payload["timedRepositories"], [str(big)])
+        self.hook.calls.clear()
+        self.monitor.poll()
+        payload = self.changed()
+        self.assertEqual(self.status_calls(), {str(big)})
+        self.assertEqual(self.planned(), [str(big)])
+        self.assertEqual(payload["totals"]["dirtyRepos"], 2)
+        self.assertEqual(payload["timedRepositories"], [str(big)])
+        # The request is a whole line: its start alone asks for nothing.
+        self.hook.calls.clear()
+        self.monitor.send(b"po")
+        self.assertTrue(self.monitor.quiet(0.8), "half a request was answered")
+        self.monitor.send(b"ll\n")
+        self.changed()
+        self.assertEqual(self.status_calls(), {str(big)})
+
+    def test_poll_without_timed_repositories_answers_and_checks_nothing(self):
+        self.repository("one")
+        self.git_hook()
+        for limits in ((), self.REPO_LIMIT):
+            with self.subTest(limits=limits):
+                watch = self.watch([{"path": str(self.projects), "depth": 2}], limits=limits)
+                self.assertEqual(watch.line()["timedRepositories"], [])
+                self.hook.calls.clear()
+                watch.poll()
+                self.assertEqual(watch.line()["repoCount"], 1)
+                self.assertEqual(self.hook.calls, [])
+                self.assertTrue(watch.quiet(0.8), "one poll was answered twice")
+                self.assertEqual(watch.close(), 0)
+
+    def test_timed_repository_is_watched_again_once_it_fits_and_timed_when_it_grows(self):
+        big = self.wide("big")
+        self.git_hook()
+        self.start(limits=self.REPO_LIMIT)
+        self.hook.calls.clear()
+        (big / "wide").rename(self.root / "moved-out")
+        # Its top directory is watched for repositories that come and go.
+        # That looks for repositories only: no status, and no new plan.
+        self.assertEqual(self.changed()["timedRepositories"], [str(big)])
+        self.assertEqual(self.hook.calls, [])
+        self.monitor.poll()
+        self.assertEqual(self.changed()["timedRepositories"], [])
+        # Live again: an edit arrives without a poll.
+        (big / "tracked.txt").write_text("changed\n")
+        payload = self.changed()
+        self.assertEqual(payload["totals"]["dirtyRepos"], 1)
+        self.assertEqual(payload["timedRepositories"], [])
+        for index in range(60):
+            (big / "grown" / str(index)).mkdir(parents=True)
+        self.assertEqual(self.changed()["timedRepositories"], [str(big)])
+        (big / "tracked.txt").write_text("initial\n")
+        self.assertTrue(self.monitor.quiet(0.8), "a repository that grew over its limit is still watched")
+        self.monitor.poll()
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 0)
+
+    def test_each_poll_checks_every_timed_repository_and_plans_one_in_turn(self):
+        first, second = self.wide("first"), self.wide("second")
+        self.repository("small")
+        self.git_hook()
+        self.assertEqual(self.start(limits=self.REPO_LIMIT)["timedRepositories"], [str(first), str(second)])
+        (second / ".lfsconfig").write_text("[lfs]\n")
+        planned = []
+        for _ in range(4):
+            self.hook.calls.clear()
+            self.monitor.poll()
+            payload = self.changed()
+            self.assertTrue(next(row for row in payload["repos"] if row["path"] == str(second))["usesLfs"])
+            self.assertIs(payload.get("watchRequestComplete"), True)
+            self.assertEqual(self.status_calls(), {str(first), str(second)})
+            planned += self.planned()
+        self.assertEqual(planned, [str(first), str(second)] * 2)
+        # The second one shrinks: it is found on its turn, and the first stays timed.
+        (second / "wide").rename(self.root / "moved-out")
+        self.monitor.poll()
+        self.assertEqual(self.changed()["timedRepositories"], [str(first), str(second)])
+        self.monitor.poll()
+        self.assertEqual(self.changed()["timedRepositories"], [str(first)])
+
+    def test_refresh_checks_and_plans_timed_repositories_too(self):
+        big, small = self.wide("big"), self.repository("small")
+        self.git_hook()
+        self.start(limits=self.REPO_LIMIT)
+        self.hook.calls.clear()
+        self.monitor.refresh()
+        self.assertEqual(self.changed()["timedRepositories"], [str(big)])
+        self.assertEqual(self.status_calls(), {str(big), str(small)})
+        self.assertEqual(sorted(self.planned()), [str(big), str(small)])
+        (big / "wide").rename(self.root / "moved-out")
+        self.monitor.refresh()
+        self.assertEqual(self.changed()["timedRepositories"], [])
+
+    def test_repository_stays_live_at_its_exact_directory_limit(self):
+        # An empty files-backend repository without an init template needs five
+        # watches: the checkout, .git, refs, refs/heads and refs/tags.
+        repo = self.init_repo(self.projects / "boundary", "--template=", "--ref-format=files", commit=False)
+        self.assertEqual(self.start(limits=("--repo-watch-limit", "5"))["timedRepositories"], [])
+        (repo / "edit").write_text("live")
+        self.assertTrue(self.changed()["repos"][0]["dirty"])
+        (repo / "sixth-directory").mkdir()
+        self.assertEqual(self.changed()["timedRepositories"], [str(repo)])
+
+    def test_repository_limit_counts_watched_worktree_and_git_directories_only(self):
+        ignored = self.wide("ignored", below="node_modules")
+        tracked = self.wide("tracked", below="build/kept")
+        for index in range(60):
+            (tracked / "build/kept" / str(index) / "file").write_text("tracked")
+        self.git("add", "-f", "build", cwd=tracked)
+        self.git("commit", "-qm", "tracked files in an ignored tree", cwd=tracked)
+        metadata = self.wide("metadata", below=".git/private")
+        files = self.repository("files")
+        for index in range(200):
+            (files / f"file-{index}").write_text("untracked")
+        payload = self.start(limits=self.REPO_LIMIT)
+        self.assertEqual(payload["timedRepositories"], [str(metadata), str(tracked)])
+        (ignored / "tracked.txt").write_text("changed\n")
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 2, "files and ignored: live")
+
+    def test_watch_limit_is_selectable_and_its_overflow_still_stops_the_watcher(self):
+        repo = self.wide("one", count=8200)
+        folders = [{"path": str(self.projects), "depth": 2}]
+        stopped = self.watch(folders)
+        self.assertEqual(stopped.process.wait(timeout=30), 1)
+        stopped.close()
+        self.assertIn(b"Directory watch limit reached", stopped.stderr)
+        self.assertEqual(self.start(limits=("--watch-limit", "16384"))["timedRepositories"], [])
+        (repo / "wide/8199/file").write_text("seen through a watch above the default limit")
+        self.assertEqual(self.changed()["totals"]["dirtyRepos"], 1)
+        self.assertEqual(self.monitor.close(), 0)
+        # Two repositories that each fit can still need more than the total.
+        self.wide("two", count=8200)
+        both = ("--watch-limit", "16384", "--repo-watch-limit", "16384")
+        stopped = self.watch(folders, limits=both)
+        self.assertEqual(stopped.process.wait(timeout=30), 1)
+        stopped.close()
+        self.assertIn(b"Directory watch limit reached", stopped.stderr)
+        self.assertEqual(stopped.lines.get(timeout=5), None, "a status was sent before the limit stopped it")
+        timed = self.watch(folders, limits=("--repo-watch-limit", "8192"))
+        self.assertEqual(len(timed.line()["timedRepositories"]), 2)
+        self.assertEqual(timed.close(), 0)
+
+    def test_repository_limit_does_not_hide_other_planning_failures(self):
+        repo = self.wide("one")
+        (repo / ".gitignore").write_text("*.tmp/\n")
+        for index in range(8200):
+            (repo / f"{index}.tmp").mkdir()
+        watch = self.watch([{"path": str(repo), "depth": 0}], limits=self.REPO_LIMIT)
+        self.assertEqual(watch.process.wait(timeout=30), 1)
+        watch.close()
+        self.assertIn(b"Ignored directory limit reached", watch.stderr)
 
     def test_edits_refresh_only_the_affected_repository_and_do_not_loop(self):
         first, _second = self.repository("one"), self.repository("two")
@@ -596,6 +804,21 @@ class WatcherTest(HelperTest):
             ([], 2, b"usage: ", b"--folders-json"),
             (["--folders-json", "[1]"], 1, stopped, b"absolute path"),
             (["--folders-json", "[]", "--trusted-json", "{}"], 1, stopped, b"Trusted repositories must be"),
+            *(
+                (["--folders-json", "[]", "--watch-limit", value], 2, b"usage: ", b"a number from 8192 to 16384")
+                for value in ("8191", "16385", "0", "+9000", "9000.0", " 9000", "0x2400", "", "9" * 40)
+            ),
+            *(
+                (["--folders-json", "[]", *limits], 2, b"usage: ", b"0 or a number up to the watch limit")
+                for limits in (
+                    ["--repo-watch-limit", "8193"],
+                    ["--repo-watch-limit", "9001", "--watch-limit", "9000"],
+                    ["--watch-limit", "9000", "--repo-watch-limit", "9001"],
+                    ["--repo-watch-limit", "all"],
+                    ["--repo-watch-limit", "+1"],
+                )
+            ),
+            (["--folders-json", "[]", "--repo-watch-limit"], 2, b"usage: ", b"expected one argument"),
         ):
             with self.subTest(args=args):
                 result = self.run_helper("watch", *args)
@@ -603,6 +826,30 @@ class WatcherTest(HelperTest):
                 self.assertEqual(result.stdout, b"")
                 self.assertTrue(result.stderr.startswith(start), result.stderr)
                 self.assertIn(text, result.stderr)
+
+    def test_limits_are_accepted_in_either_order_and_up_to_their_bounds(self):
+        for limits in (
+            ["--repo-watch-limit", "9000", "--watch-limit", "9000"],
+            ["--watch-limit=16384", "--repo-watch-limit=16384"],
+            ["--watch-limit", "8192", "--repo-watch-limit", "1"],
+            ["--repo-watch-limit", "0"],
+        ):
+            with self.subTest(limits=limits):
+                watch = self.watch([], limits=limits)
+                self.assertEqual(watch.line()["timedRepositories"], [])
+                self.assertEqual(watch.close(), 0)
+
+    def test_limits_belong_to_watch_only(self):
+        repo = self.repository("one")
+        for option in ("--watch-limit", "--repo-watch-limit"):
+            for command_name in ("status", "fetch", "identity"):
+                with self.subTest(option=option, command=command_name):
+                    result = self.run_helper(command_name, "--folders-json", "[]", option, "8192")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(b"unrecognized arguments: " + option.encode(), result.stderr)
+        # The other commands' abbreviations keep their meaning.
+        result = self.run_helper("identity", "--repo", json.dumps(str(repo)))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

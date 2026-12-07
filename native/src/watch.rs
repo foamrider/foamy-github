@@ -7,9 +7,17 @@
 //! (directories, .gitignore, config, attributes) rebuilds that
 //! repository's watch plan. A line on stdin rescans everything; EOF on
 //! stdin ends the watcher (exit 0).
+//!
+//! `--repo-watch-limit N` (off at 0) keeps one large repository from using
+//! the whole watch limit: a repository whose plan needs more than N
+//! directories gets no watches. It keeps its status row, is named in the
+//! payload's `timedRepositories`, and is checked again only on the stdin
+//! line `poll` (its status, and one bounded plan per poll so it returns to
+//! live monitoring once it fits) or a full rescan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -20,12 +28,16 @@ use rustix::io::Errno;
 
 use crate::error::{Error, Result};
 use crate::git;
-use crate::json::Json;
+use crate::json::{Json, Obj};
 use crate::paths;
 use crate::pin::{Pin, open_directory_at};
 use crate::status::{self, Folder, Repository, Row, ScanBudget, Trust};
 
-pub const MAX_WATCHES: usize = 8192;
+pub const DEFAULT_WATCHES: usize = 8192;
+pub const MAX_WATCH_LIMIT: usize = 16384;
+// Fixed bounds; `--watch-limit` raises only the number of watches.
+const MAX_DISCOVERY_WATCHES: usize = 8192;
+const MAX_IGNORED_DIRECTORIES: usize = 8192;
 pub const MAX_WATCH_LINKS: usize = 32768;
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -46,8 +58,69 @@ const MASK: u32 = MODIFY | ATTRIB | CLOSE_WRITE | TOPOLOGY;
 
 fn watch_limit() -> Error {
     Error::inspection(
-        "Directory watch limit reached. Use timed refresh or select narrower repository folders.",
+        "Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders.",
     )
+}
+
+/// `--watch-limit` and `--repo-watch-limit`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Watches in total: every live repository plus folder discovery.
+    pub total: usize,
+    /// Directories one repository may watch; 0 turns the limit off.
+    pub repository: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            total: DEFAULT_WATCHES,
+            repository: 0,
+        }
+    }
+}
+
+impl Limits {
+    /// The most directories one plan may hold.
+    fn plan(&self) -> usize {
+        if self.repository > 0 {
+            self.repository.min(self.total)
+        } else {
+            self.total
+        }
+    }
+}
+
+/// Why planning stopped. `Over` is a count, never a failure, so it cannot
+/// hide an error and no error can be taken for it.
+#[derive(Debug)]
+enum Stop {
+    Over,
+    Failed(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Stop {
+        Stop::Failed(error)
+    }
+}
+
+type Planned<T> = std::result::Result<T, Stop>;
+
+/// How a repository is kept current.
+enum Coverage {
+    Live(WatchPlan),
+    /// Over the repository limit: no watches, status on `poll` only.
+    Timed,
+}
+
+impl Coverage {
+    fn live(&self) -> Option<&WatchPlan> {
+        match self {
+            Coverage::Live(plan) => Some(plan),
+            Coverage::Timed => None,
+        }
+    }
 }
 
 /// One inotify instance and its watches (watch descriptor → path).
@@ -81,8 +154,8 @@ impl Inotify {
     }
 
     /// Watches exactly `paths` (adding and removing watches).
-    pub fn reconcile(&mut self, wanted: &BTreeSet<Vec<u8>>) -> Result<()> {
-        if wanted.len() > MAX_WATCHES {
+    pub fn reconcile(&mut self, wanted: &BTreeSet<Vec<u8>>, limit: usize) -> Result<()> {
+        if wanted.len() > limit {
             return Err(watch_limit());
         }
         let existing: HashSet<Vec<u8>> = self.paths.values().cloned().collect();
@@ -165,7 +238,7 @@ impl Inotify {
 
 /// Worktree directories with tracked or non-ignored paths, and Git status
 /// inputs in the per-worktree and common Git directories.
-fn repository_directories(repo: &Repository, trust: &Trust) -> Result<WatchPlan> {
+fn repository_directories(repo: &Repository, trust: &Trust, limits: Limits) -> Result<Coverage> {
     // Couldn't pin (moved, deleted, broken .git pointer): plan hardened,
     // like an untrusted repository, and keep watching the rest.
     let pin = status::trusted_pin(&repo.path, trust).ok().flatten();
@@ -176,22 +249,30 @@ fn repository_directories(repo: &Repository, trust: &Trust) -> Result<WatchPlan>
         }
         None => match status::untrusted_status_policy(&repo.path) {
             Ok(policy) => policy,
-            Err(error) if error.is_inspection() => return Ok(WatchPlan::default()),
+            Err(error) if error.is_inspection() => {
+                return Ok(Coverage::Live(WatchPlan::default()));
+            }
             Err(error) => return Err(error),
         },
     };
-    let directories = plan(&repo.path, &policy, config_pin.as_deref())?;
+    let coverage = match plan(&repo.path, &policy, config_pin.as_deref(), limits.plan()) {
+        Ok(plan) => Coverage::Live(plan),
+        Err(Stop::Over) if limits.repository > 0 => Coverage::Timed,
+        Err(Stop::Over) => return Err(watch_limit()),
+        Err(Stop::Failed(error)) => return Err(error),
+    };
     if let Some(pin) = &policy.pin {
         pin.verify_absent()?;
     }
-    Ok(directories)
+    Ok(coverage)
 }
 
 fn plan(
     root: &[u8],
     policy: &crate::config::Policy,
     config_pin: Option<&Pin>,
-) -> Result<WatchPlan> {
+    limit: usize,
+) -> Planned<WatchPlan> {
     // Git names ignored trees in one call; never recurse into dependency or
     // build trees, but keep directories holding tracked files.
     let mut ignored: HashSet<Vec<u8>> = HashSet::new();
@@ -199,7 +280,7 @@ fn plan(
         if record.ends_with(b"/") {
             let end = record.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
             ignored.insert(paths::normalize(&paths::join(root, &record[..end])));
-            if ignored.len() > MAX_WATCHES {
+            if ignored.len() > MAX_IGNORED_DIRECTORIES {
                 return Err(Error::inspection(
                     "Ignored directory limit reached. Use timed refresh or select narrower repository folders.",
                 ));
@@ -248,6 +329,7 @@ fn plan(
         &mut found,
         budget,
         &mut coverage,
+        limit,
     )?;
     let mut plan = WatchPlan {
         on_branch: inputs.on_branch,
@@ -275,17 +357,25 @@ fn plan(
             .filter(|d| paths::is_relative_to(file, d))
             .max_by_key(|d| d.len());
         let base = git_root.map_or(root, |d| d.as_slice());
-        if plan.watch_input(base, file, git_root.is_some(), &found, budget)? {
+        if plan.watch_input(base, file, git_root.is_some(), &found, budget, limit)? {
             coverage.full = true;
             plan.indirect_input |= config;
         }
     }
     for path in &git_dirs {
-        walk(path, Tree::Git, &ignored, &mut found, budget, &mut coverage)?;
+        walk(
+            path,
+            Tree::Git,
+            &ignored,
+            &mut found,
+            budget,
+            &mut coverage,
+            limit,
+        )?;
     }
     plan.directories.extend(found);
-    if plan.directories.len() > MAX_WATCHES {
-        return Err(watch_limit());
+    if plan.directories.len() > limit {
+        return Err(Stop::Over);
     }
     Ok(plan)
 }
@@ -411,7 +501,8 @@ impl WatchPlan {
         metadata: bool,
         worktree: &BTreeSet<Vec<u8>>,
         budget: &mut ScanBudget,
-    ) -> Result<bool> {
+        limit: usize,
+    ) -> Planned<bool> {
         let Some(relative) = paths::relative_to(file, base) else {
             return Ok(false);
         };
@@ -420,18 +511,15 @@ impl WatchPlan {
         let mut dir = match open_directory_at(None, base) {
             Ok(fd) => fd,
             Err(error) if error.errno().is_some_and(status::skips_directory) => return Ok(false),
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         while let Some(name) = parts.next() {
             budget.check()?;
             if !metadata && !worktree.contains(&path) {
                 break;
             }
-            if metadata
-                && self.directories.insert(path.clone())
-                && self.directories.len() > MAX_WATCHES
-            {
-                return Err(watch_limit());
+            if metadata && self.directories.insert(path.clone()) && self.directories.len() > limit {
+                return Err(Stop::Over);
             }
             path = paths::join(&path, name);
             // O_PATH can identify any entry, including a link, without opening
@@ -443,9 +531,9 @@ impl WatchPlan {
                     self.inputs.insert(path);
                     return Ok(false);
                 }
-                Err(errno) => return Err(Error::os(errno, Some(&path))),
+                Err(errno) => return Err(Error::os(errno, Some(&path)).into()),
             };
-            let stat = fstat(&entry)?;
+            let stat = fstat(&entry).map_err(Error::from)?;
             let kind = FileType::from_raw_mode(stat.st_mode);
             if parts.peek().is_none() || kind != FileType::Directory {
                 self.inputs.insert(path);
@@ -529,7 +617,14 @@ fn walk(
     found: &mut BTreeSet<Vec<u8>>,
     budget: &mut ScanBudget,
     coverage: &mut MetadataCoverage,
-) -> Result<()> {
+    limit: usize,
+) -> Planned<()> {
+    // The Git directory may lie inside the worktree. Charge each distinct
+    // path when queued, even when two walks inspect it with different rules.
+    found.insert(base.to_vec());
+    if found.len() > limit {
+        return Err(Stop::Over);
+    }
     let mut pending = vec![(base.to_vec(), tree)];
     while let Some((path, mut tree)) = pending.pop() {
         budget.check()?;
@@ -541,13 +636,12 @@ fn walk(
                 Ok(meta) if !meta.is_dir() => tree = Tree::Git,
                 Ok(_) => {}
                 Err(error) if error.raw_os_error().is_some_and(status::skips_directory) => {}
-                Err(error) => return Err(Error::os(error, Some(&head))),
+                Err(error) => return Err(Error::os(error, Some(&head)).into()),
             }
         }
-        found.insert(path.clone());
-        if found.len() > MAX_WATCHES {
-            return Err(watch_limit());
-        }
+        // Stop at the first directory over the limit: nothing more is queued,
+        // and the count is reported after this listing, apart from its errors.
+        let mut over = false;
         // Deleted, replaced or unreadable since it was queued: its parent's
         // watch reports the change (scan_dir skips it).
         status::scan_dir(&path, budget, |name, is_dir, is_link| {
@@ -561,7 +655,7 @@ fn walk(
                 }
                 return Ok(());
             }
-            if !is_dir {
+            if !is_dir || over {
                 return Ok(());
             }
             let child_tree = match (tree, name) {
@@ -575,13 +669,17 @@ fn walk(
             };
             let child = paths::join(&path, name);
             if !matches!(tree, Tree::Worktree) || !ignored.contains(&child) {
-                pending.push((child, child_tree));
-                if pending.len() + found.len() > MAX_WATCHES {
-                    return Err(watch_limit());
+                found.insert(child.clone());
+                over = found.len() > limit;
+                if !over {
+                    pending.push((child, child_tree));
                 }
             }
             Ok(())
         })?;
+        if over {
+            return Err(Stop::Over);
+        }
     }
     Ok(())
 }
@@ -617,7 +715,7 @@ fn visit(
     budget: &mut ScanBudget,
 ) -> Result<()> {
     budget.check()?;
-    if found.len() >= MAX_WATCHES {
+    if found.len() >= MAX_DISCOVERY_WATCHES {
         return Err(Error::inspection(
             "Discovery watch limit reached. Select narrower repository folders.",
         ));
@@ -652,10 +750,13 @@ fn visit(
 pub struct Watcher {
     folders: Vec<Folder>,
     trust: Trust,
+    limits: Limits,
     roots: Vec<Vec<u8>>,
     pub notify: Inotify,
     repositories: BTreeMap<Vec<u8>, Repository>,
-    plans: HashMap<Vec<u8>, WatchPlan>,
+    plans: HashMap<Vec<u8>, Coverage>,
+    // The timed repository planned last; the next poll plans the one after it.
+    replanned: Option<Vec<u8>>,
     rows: Vec<(Vec<u8>, Row)>,
     lfs: HashMap<Vec<u8>, bool>,
     discovery: BTreeSet<Vec<u8>>,
@@ -675,6 +776,68 @@ impl Changes {
     fn any(&self) -> bool {
         !self.dirty.is_empty() || !self.rebuild.is_empty() || self.discover
     }
+
+    fn merge(&mut self, other: Changes) {
+        self.dirty.extend(other.dirty);
+        self.rebuild.extend(other.rebuild);
+        self.discover |= other.discover;
+    }
+}
+
+/// A request on stdin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Request {
+    /// Rescan everything: any line that is not exactly `poll`.
+    Refresh,
+    /// Check the timed repositories.
+    Poll,
+}
+
+/// Splits stdin into requests and keeps no bytes: only how much of `poll`
+/// the current line has matched, or that the rest of the line is ignored.
+/// Any other text asks for a rescan at its first differing byte, as every
+/// byte on stdin did before `poll` existed, so a longer line or one without
+/// its newline costs no memory and still rescans.
+#[derive(Debug)]
+pub enum Requests {
+    /// This many bytes of the line so far are the start of `poll`.
+    Matching(usize),
+    /// The line already asked for a rescan; skip to its end.
+    Ignoring,
+}
+
+impl Default for Requests {
+    fn default() -> Requests {
+        Requests::Matching(0)
+    }
+}
+
+impl Requests {
+    const POLL: &[u8] = b"poll\n";
+
+    pub fn feed(&mut self, bytes: &[u8], mut request: impl FnMut(Request)) {
+        for &byte in bytes {
+            let line_ends = byte == b'\n';
+            *self = match *self {
+                Requests::Matching(matched) if byte == Self::POLL[matched] => {
+                    if line_ends {
+                        request(Request::Poll);
+                    }
+                    Requests::Matching(if line_ends { 0 } else { matched + 1 })
+                }
+                Requests::Matching(_) => {
+                    request(Request::Refresh);
+                    if line_ends {
+                        Requests::Matching(0)
+                    } else {
+                        Requests::Ignoring
+                    }
+                }
+                Requests::Ignoring if line_ends => Requests::Matching(0),
+                Requests::Ignoring => Requests::Ignoring,
+            };
+        }
+    }
 }
 
 const REBUILD_NAMES: [&[u8]; 6] = [
@@ -687,7 +850,7 @@ const REBUILD_NAMES: [&[u8]; 6] = [
 ];
 
 impl Watcher {
-    pub fn new(folders: Vec<Folder>, trust: Trust) -> Result<Watcher> {
+    pub fn new(folders: Vec<Folder>, trust: Trust, limits: Limits) -> Result<Watcher> {
         let roots = folders
             .iter()
             .map(|folder| paths::realpath(&paths::normalize(&paths::expanduser(&folder.path))))
@@ -695,10 +858,12 @@ impl Watcher {
         Ok(Watcher {
             folders,
             trust,
+            limits,
             roots,
             notify: Inotify::new()?,
             repositories: BTreeMap::new(),
             plans: HashMap::new(),
+            replanned: None,
             rows: Vec::new(),
             lfs: HashMap::new(),
             discovery: BTreeSet::new(),
@@ -706,7 +871,12 @@ impl Watcher {
         })
     }
 
-    pub fn refresh(&mut self, mut changes: Changes) -> Result<Json> {
+    fn refresh(&mut self, mut changes: Changes, request: Option<Request>) -> Result<Json> {
+        if request == Some(Request::Refresh) {
+            changes.dirty.extend(self.repositories.keys().cloned());
+            changes.rebuild.extend(self.repositories.keys().cloned());
+            changes.discover = true;
+        }
         if changes.discover {
             self.discovery = discovery_directories(&self.folders)?;
             let current: BTreeMap<Vec<u8>, Repository> =
@@ -727,27 +897,48 @@ impl Watcher {
             self.plans.retain(|path, _| known.contains_key(path));
             self.lfs.retain(|path, _| known.contains_key(path));
         }
+        if request == Some(Request::Poll) {
+            let timed = self.timed();
+            // One bounded plan per poll lets a repository that shrank return
+            // to live monitoring, without walking every large tree each time.
+            let next = self
+                .replanned
+                .as_ref()
+                .and_then(|last| {
+                    timed
+                        .range::<Vec<u8>, _>((Excluded(last), Unbounded))
+                        .next()
+                })
+                .or_else(|| timed.first())
+                .cloned();
+            if let Some(path) = &next {
+                changes.rebuild.insert(path.clone());
+            }
+            self.replanned = next;
+            // Timed rows have no events to invalidate cached LFS markers.
+            // repository_status reads them alongside Git status on this poll.
+            for path in &timed {
+                self.lfs.remove(path);
+            }
+            changes.dirty.extend(timed);
+        }
         for path in changes
             .rebuild
             .iter()
             .filter(|path| self.repositories.contains_key(*path))
         {
             let repo = &self.repositories[path];
-            self.plans
-                .insert(path.clone(), repository_directories(repo, &self.trust)?);
+            let coverage = repository_directories(repo, &self.trust, self.limits)?;
+            self.plans.insert(path.clone(), coverage);
             // Git LFS use is read on a rescan only, not on every status update.
             let lfs = status::uses_lfs(&repo.path);
             if self.lfs.get(path) != Some(&lfs) {
                 self.lfs.insert(path.clone(), lfs);
                 changes.dirty.insert(path.clone());
             }
-            if self
-                .plans
-                .values()
-                .map(|p| p.directories.len())
-                .sum::<usize>()
-                > MAX_WATCH_LINKS
-                || self.plans.values().map(|p| p.inputs.len()).sum::<usize>() > MAX_WATCH_LINKS
+            let live = || self.plans.values().filter_map(Coverage::live);
+            if live().map(|p| p.directories.len()).sum::<usize>() > MAX_WATCH_LINKS
+                || live().map(|p| p.inputs.len()).sum::<usize>() > MAX_WATCH_LINKS
             {
                 return Err(Error::inspection(
                     "Total directory monitoring limit reached. Use timed refresh or select fewer repositories.",
@@ -756,6 +947,9 @@ impl Watcher {
         }
         self.owners.clear();
         for (repo, plan) in &self.plans {
+            let Some(plan) = plan.live() else {
+                continue;
+            };
             for directory in &plan.directories {
                 self.owners
                     .entry(directory.clone())
@@ -766,7 +960,7 @@ impl Watcher {
         // Install watches before computing status so edits during Git commands queue up.
         let mut wanted: BTreeSet<Vec<u8>> = self.owners.keys().cloned().collect();
         wanted.extend(self.discovery.iter().cloned());
-        self.notify.reconcile(&wanted)?;
+        self.notify.reconcile(&wanted, self.limits.total)?;
         let selected: Vec<Repository> = changes
             .dirty
             .iter()
@@ -789,7 +983,32 @@ impl Watcher {
             }
         }
         let rows = self.rows.iter().map(|(_, row)| row.clone()).collect();
-        Ok(Json::Obj(status::payload_from_rows(rows, &self.folders)?))
+        let mut payload = status::payload_from_rows(rows, &self.folders)?;
+        // At most one path per repository (status::MAX_REPOSITORIES), sorted.
+        payload.set(
+            "timedRepositories",
+            Json::Arr(self.timed().into_iter().map(Json::Str).collect()),
+        );
+        payload.set("watchRequestComplete", Json::Bool(request.is_some()));
+        // Count installed descriptors: skipped directories have none and aliases can share one.
+        payload.set(
+            "watchUsage",
+            Json::Obj(
+                Obj::new()
+                    .with("used", self.notify.paths.len())
+                    .with("limit", self.limits.total),
+            ),
+        );
+        Ok(Json::Obj(payload))
+    }
+
+    /// The repositories over the repository limit, which no watch covers.
+    fn timed(&self) -> BTreeSet<Vec<u8>> {
+        self.plans
+            .iter()
+            .filter(|(_, coverage)| matches!(coverage, Coverage::Timed))
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// Folds a batch of events into `changes`.
@@ -826,11 +1045,15 @@ impl Watcher {
                     // A private metadata file can change Git's effective
                     // config or ignore rules, including by atomic replacement.
                     if topology
-                        || self.plans.get(repo).is_some_and(|plan| {
-                            plan.indirect_input
-                                || plan.inputs.contains(&file)
-                                || (plan.on_branch && head_event)
-                        })
+                        || self
+                            .plans
+                            .get(repo)
+                            .and_then(Coverage::live)
+                            .is_some_and(|plan| {
+                                plan.indirect_input
+                                    || plan.inputs.contains(&file)
+                                    || (plan.on_branch && head_event)
+                            })
                     {
                         changes.rebuild.insert(repo.clone());
                     }
@@ -864,13 +1087,18 @@ impl Watcher {
                 .and_then(|()| stdout.flush())
                 .map_err(|error| Error::os(error, None))
         };
-        let first = self.refresh(Changes {
-            discover: true,
-            ..Changes::default()
-        })?;
+        let first = self.refresh(
+            Changes {
+                discover: true,
+                ..Changes::default()
+            },
+            None,
+        )?;
         emit(&first)?;
         let stdin = std::io::stdin();
+        let mut requests = Requests::default();
         let mut pending = Changes::default();
+        let mut request = None;
         let mut deadline: Option<Instant> = None;
         loop {
             let timeout =
@@ -906,24 +1134,24 @@ impl Watcher {
                 if n == 0 {
                     return Ok(());
                 }
-                // Manual refresh and completed remote operations also reconcile discovery.
-                pending.dirty.extend(self.repositories.keys().cloned());
-                pending.rebuild.extend(self.repositories.keys().cloned());
-                pending.discover = true;
+                requests.feed(&buffer[..n], |command| {
+                    // A full refresh also checks every timed repository.
+                    if request != Some(Request::Refresh) {
+                        request = Some(command);
+                    }
+                });
             }
             if events {
                 let batch = self.notify.read()?;
                 let changes = self.changes(batch)?;
-                pending.dirty.extend(changes.dirty);
-                pending.rebuild.extend(changes.rebuild);
-                pending.discover |= changes.discover;
+                pending.merge(changes);
             }
-            if pending.any() && deadline.is_none() {
+            if (pending.any() || request.is_some()) && deadline.is_none() {
                 // A fixed window coalesces save bursts without starving continuous edits.
                 deadline = Some(Instant::now() + DEBOUNCE);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                let payload = self.refresh(std::mem::take(&mut pending))?;
+                let payload = self.refresh(std::mem::take(&mut pending), request.take())?;
                 emit(&payload)?;
                 deadline = None;
             }
@@ -971,8 +1199,51 @@ mod tests {
     }
 
     #[test]
+    fn stdin_requests_are_framed_without_buffering() {
+        let requests = |chunks: &[&[u8]]| {
+            let mut state = Requests::default();
+            let mut seen = Vec::new();
+            for chunk in chunks {
+                state.feed(chunk, |request| seen.push(request));
+            }
+            seen
+        };
+        use Request::{Poll, Refresh};
+        assert_eq!(requests(&[b"poll\n"]), [Poll]);
+        assert_eq!(
+            requests(&[b"po", b"ll", b"\n"]),
+            [Poll],
+            "split across reads"
+        );
+        assert_eq!(
+            requests(&[b"poll\npoll\nrefresh\npoll\n"]),
+            [Poll, Poll, Refresh, Poll]
+        );
+        // Every other line keeps the meaning it had: a rescan, also unterminated.
+        assert_eq!(requests(&[b"refresh\n"]), [Refresh]);
+        assert_eq!(requests(&[b"refresh"]), [Refresh]);
+        assert_eq!(requests(&[b"\n"]), [Refresh]);
+        assert_eq!(
+            requests(&[b"polls\n", b"poll \n", b"POLL\n", b" poll\n"]),
+            [Refresh; 4]
+        );
+        assert_eq!(requests(&[b"pol\npoll\n"]), [Refresh, Poll]);
+        // A line of any length is one rescan, and the next line is read afresh.
+        let long = vec![b'x'; 1 << 20];
+        assert_eq!(
+            requests(&[&long, &long, b"poll\n", b"poll\n"]),
+            [Refresh, Poll]
+        );
+        assert_eq!(
+            requests(&[b"poll"]),
+            [],
+            "an unfinished poll waits for its newline"
+        );
+    }
+
+    #[test]
     fn overflow_recreates_the_instance_and_rescans_everything() {
-        let mut watcher = Watcher::new(Vec::new(), Trust::default()).unwrap();
+        let mut watcher = Watcher::new(Vec::new(), Trust::default(), Limits::default()).unwrap();
         let repo = Repository {
             path: b"/r".to_vec(),
             name: b"r".to_vec(),
@@ -996,6 +1267,7 @@ mod tests {
                 depth: 0,
             }],
             Trust::default(),
+            Limits::default(),
         )
         .unwrap();
         watcher.roots = vec![b"/p/one".to_vec()];
@@ -1037,19 +1309,41 @@ mod tests {
     fn a_vanished_directory_is_skipped_and_too_many_watches_is_an_error() {
         let mut notify = Inotify::new().unwrap();
         let missing = BTreeSet::from([b"/nonexistent/foamy-github".to_vec()]);
-        notify.reconcile(&missing).unwrap(); // ENOENT is skipped
+        notify.reconcile(&missing, DEFAULT_WATCHES).unwrap(); // ENOENT is skipped
         let deep = BTreeSet::from([[&b"/"[..], &[b'd'; 4096]].concat()]);
-        notify.reconcile(&deep).unwrap(); // and so is ENAMETOOLONG
-        let too_many: BTreeSet<Vec<u8>> = (0..=MAX_WATCHES)
+        notify.reconcile(&deep, DEFAULT_WATCHES).unwrap(); // and so is ENAMETOOLONG
+        let too_many: BTreeSet<Vec<u8>> = (0..=DEFAULT_WATCHES)
             .map(|n| format!("/d{n}").into_bytes())
             .collect();
         assert!(
             notify
-                .reconcile(&too_many)
+                .reconcile(&too_many, DEFAULT_WATCHES)
                 .unwrap_err()
                 .to_string()
                 .contains("watch limit")
         );
+    }
+
+    #[test]
+    fn overlapping_worktree_and_git_walks_count_each_directory_once() {
+        let dir = crate::pin::test_directory("foamy-github-overlap-");
+        let metadata = dir.join("repo-data");
+        std::fs::create_dir_all(metadata.join("refs")).unwrap();
+        let mut found = BTreeSet::new();
+        for (path, tree) in [(&dir, Tree::Worktree), (&metadata, Tree::Git)] {
+            walk(
+                paths::bytes(path),
+                tree,
+                &HashSet::new(),
+                &mut found,
+                &mut ScanBudget::new(),
+                &mut MetadataCoverage::default(),
+                3,
+            )
+            .unwrap();
+        }
+        assert_eq!(found.len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1062,6 +1356,7 @@ mod tests {
             &mut found,
             &mut ScanBudget::new(),
             &mut MetadataCoverage::default(),
+            DEFAULT_WATCHES,
         )
         .unwrap();
         assert_eq!(found.len(), 1);
@@ -1077,9 +1372,27 @@ mod tests {
             &mut found,
             &mut ScanBudget::with(10),
             &mut MetadataCoverage::default(),
+            DEFAULT_WATCHES,
         )
         .unwrap_err();
+        // The scan budget is a failure, never the directory count.
+        let Stop::Failed(error) = error else {
+            panic!("the scan limit was taken for the directory count");
+        };
         assert!(error.to_string().contains("scan limit"));
+        let mut found = BTreeSet::new();
+        let over = walk(
+            paths::bytes(&dir),
+            Tree::Worktree,
+            &HashSet::new(),
+            &mut found,
+            &mut ScanBudget::new(),
+            &mut MetadataCoverage::default(),
+            40,
+        )
+        .unwrap_err();
+        assert!(matches!(over, Stop::Over), "{over:?}");
+        assert!(found.len() <= 41, "the walk went on past the limit");
         let error = discovery_with(
             &[Folder {
                 path: paths::bytes(&dir).to_vec(),

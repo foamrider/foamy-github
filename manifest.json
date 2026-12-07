@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "foamy.github",
   "name": "Foamy GitHub",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "author": "foamrider",
   "description": "Local Git repository status with per-repository actions.",
   "kinds": [
@@ -21,7 +21,10 @@
       "refreshIntervalSec": 30,
       "fetchIntervalSec": 900,
       "repositoryFolders": [],
-      "inotifyEnabled": true
+      "inotifyEnabled": true,
+      "watchLimit": 8192,
+      "skipLargeRepos": false,
+      "repoWatchLimit": 4096
     },
     "schema": [
       {
@@ -29,6 +32,30 @@
         "type": "boolean",
         "label": "Detect changes automatically",
         "defaultValue": true
+      },
+      {
+        "key": "watchLimit",
+        "type": "integer",
+        "label": "Total directory watch limit",
+        "min": 8192,
+        "max": 16384,
+        "step": 8192,
+        "defaultValue": 8192
+      },
+      {
+        "key": "skipLargeRepos",
+        "type": "boolean",
+        "label": "Skip live monitoring for large repositories",
+        "defaultValue": false
+      },
+      {
+        "key": "repoWatchLimit",
+        "type": "integer",
+        "label": "Directory watch limit per repository",
+        "min": 1024,
+        "max": 8192,
+        "step": 1024,
+        "defaultValue": 4096
       },
       {
         "key": "refreshIntervalSec",

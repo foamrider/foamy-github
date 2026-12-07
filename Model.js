@@ -14,6 +14,9 @@ function defaultStatus() {
       unavailableRepos: 0
     },
     repos: [],
+    timedRepositories: [],
+    watchRequestComplete: false,
+    watchUsage: null,
     sync: {
       syncing: false,
       stale: true,
@@ -55,6 +58,25 @@ function parseStatus(raw) {
         if (!Number.isSafeInteger(repo[count]) || repo[count] < 0)
           return failedStatus("Invalid repository status")
       }
+    }
+    if (parsed.watchRequestComplete === undefined) parsed.watchRequestComplete = false
+    if (typeof parsed.watchRequestComplete !== "boolean") return failedStatus("Invalid repository status")
+    const usage = parsed.watchUsage
+    if (usage === undefined || usage === null) parsed.watchUsage = null
+    else {
+      if (typeof usage !== "object" || Array.isArray(usage)
+          || !Number.isInteger(usage.limit) || usage.limit < 8192 || usage.limit > 16384
+          || !Number.isInteger(usage.used) || usage.used < 0 || usage.used > usage.limit)
+        return failedStatus("Invalid repository status")
+      parsed.watchUsage = {used: usage.used, limit: usage.limit}
+    }
+    if (parsed.timedRepositories === undefined) parsed.timedRepositories = []
+    const timed = parsed.timedRepositories
+    if (!Array.isArray(timed) || timed.length > parsed.repos.length) return failedStatus("Invalid repository status")
+    if (timed.length > 0) {
+      const paths = new Set(parsed.repos.map(repo => repo.path))
+      // A timed path must identify one row exactly once in this snapshot.
+      if (!timed.every(path => paths.delete(path))) return failedStatus("Invalid repository status")
     }
     parsed.sync = Object.assign({}, fallback.sync, parsed.sync || {})
     parsed.sync.failures = Array.isArray(parsed.sync.failures) ? parsed.sync.failures : []

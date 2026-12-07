@@ -181,7 +181,9 @@ case "$sub" in
       }
       trap 'final_frame; exit 0' TERM
       if IFS= read -r -t 20 request && [ "$request" = refresh ]; then
-        printf '%s\n' '{"ok":true,"frame":"rescanned"}'
+        printf '%s\n' '{"ok":true,"frame":"live-event"}'
+        for ((i = 0; i < 600; i++)); do grep -qx await-ack "$state/block" 2>/dev/null || break; sleep 0.05; done
+        printf '%s\n' '{"ok":true,"frame":"rescanned","watchRequestComplete":true}'
         read -r -t 20 -n 1 || :
       fi
       final_frame
@@ -459,13 +461,19 @@ ShellRoot {
           panel.settings = Object.assign(settingsWith(), { inotifyEnabled: true })
           until(function() { return count("start watch") === 2 }, "watch: replacement started", function() {
             service.refresh()
-            block([], next)
+            block(["await-ack"], next)
           })
         })
       })
     },
     function(next) {
-      until(function() { return service.monitoring && service.status.frame === "rescanned" },
+      until(function() { return service.status.frame === "live-event" }, "watch: unsolicited update arrives first", function() {
+        check(service.refreshing, "watch: unsolicited status leaves the requested refresh busy")
+        block([], next)
+      })
+    },
+    function(next) {
+      until(function() { return service.monitoring && !service.refreshing && service.status.frame === "rescanned" },
         "watch: replacement handles the refresh requested before its first frame", function() {
           check(!staleShown, "watch: discarded buffered output after trust changed")
           dropPanel()
@@ -711,6 +719,7 @@ ShellRoot {
         panel.openSettings()
         until(function() { return panel.popup.bodyItem !== null && panel.editingSettings }, "chooser: settings open", function() {
           var saved = panel.bar.saved.length
+          named(panel.popup.bodyItem, "githubFolderSummary").clicked()
           panel.popup.bodyItem.browseRequested(0)
           check(!panel.opened, "chooser: the popup is released for the chooser")
           panel.closeSettings()

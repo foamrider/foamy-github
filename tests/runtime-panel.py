@@ -10,6 +10,13 @@ the cursor from Settings to the footer's Refresh (no Pull all with nothing
 to pull) and open Settings; each paste failure the kit lists in
 kit/i18n-texts.json reaches the Panel in the panel's language (Norwegian,
 switched live); a folder edit reaches the bar and trust edits reach local state;
+Settings → Monitoring shows the watch settings only with live monitoring and
+the size threshold only while large repositories are skipped, saves both
+through the Panel, and names the repositories the status leaves to timed
+(or, with timed refresh off, manual) refresh without an alert; the trusted
+repositories are on their own page, opened from Settings: a search narrows
+them, Esc empties the search, then returns to Settings with the keys on the
+button that opened the page;
 the popup closed on Settings and opened again closes on Esc (a real key
 press); the folder chooser (the helper's pick-folder on the run's private
 bus, where no portal runs) releases the popup and comes back to Settings
@@ -74,6 +81,13 @@ ShellRoot {
     return false
   }
   function settingsPage(view) { return collect(view, function(item) { return item.backTarget !== undefined })[0] }
+  function named(view, name) { return collect(view, function(item) { return item.objectName === name })[0] }
+  // The trusted repositories' rows that show (none while their page is hidden).
+  function trustRows(view) {
+    var page = named(view, "githubTrustListPage")
+    return page.visible ? collect(page, function(item) { return item.objectName === "githubTrustRow" && item.visible }) : []
+  }
+  function lastSaved(panel) { return panel.bar.saved[panel.bar.saved.length - 1].settings }
 
   FloatingWindow {
     implicitWidth: 1920; implicitHeight: 1080
@@ -123,6 +137,16 @@ ShellRoot {
     function() {
       var view = panels[1].popup.bodyItem
       return panels[1].editingSettings && view !== null && shell.keysIn(panels[1], shell.settingsPage(view))
+    },
+    // The trusted repositories' page shows, with the keys on it (on Back).
+    function() {
+      var view = panels[1].popup.bodyItem
+      return view.managingTrust && shell.keysIn(panels[1], shell.named(view, "githubTrustListPage"))
+    },
+    // Back on Settings, with the keys on the button that opened the page.
+    function() {
+      var view = panels[1].popup.bodyItem
+      return panels[1].editingSettings && !view.managingTrust && shell.keysIn(panels[1], shell.named(view, "githubManageTrust"))
     },
     // Opened again after it closed on Settings: the host gave the body the keys.
     function() { return panels[1].popup.open && shell.keysIn(panels[1], panels[1].popup.bodyItem) },
@@ -187,7 +211,8 @@ ShellRoot {
         view.activateRequested(Qt.NoModifier)
       } else if (n === 2) {
         check(panels[1].editingSettings, "settings open")
-        // Step 3 checks the paste errors in Norwegian.
+        named(panels[1].popup.bodyItem, "githubAddFolder").clicked()
+        // Step 3 checks the new editor in Norwegian.
         language.setText("no\n")
       } else if (n === 3) {
         var view1 = panels[1].popup.bodyItem
@@ -195,6 +220,7 @@ ShellRoot {
         // settingsError, in the panel's language; clearing it there leaves
         // the page's binding intact.
         var field = collect(view1, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0]
+        check(field.visible && keysIn(panels[1], field), "Add folder shows the editor and gives it keyboard focus")
         for (var english in shell.pasteErrors) {
           var shown = shell.pasteErrors[english]
           field.pasteError = english
@@ -226,6 +252,67 @@ ShellRoot {
           && args.indexOf("--trust-repository-config") < 0 && args.indexOf("--trusted-json") < 0
           && matches(service.trustedRepositories, migrated),
           "the helper gets folders and only local approvals: " + JSON.stringify(args))
+        // Settings → Monitoring. The watch settings show only with live
+        // monitoring; the size threshold only while large repositories are
+        // skipped; both save through the Panel.
+        var watchLimit = named(view1, "githubWatchLimit")
+        var advanced = named(view1, "githubAdvanced")
+        check(!watchLimit.visible && advanced && advanced.visible, "the landing page keeps monitoring under Advanced")
+        advanced.forceActiveFocus()
+        ev.keyClick(Qt.Key_Space, Qt.NoModifier, -1)
+        var skipLarge = named(view1, "githubSkipLargeRepos")
+        var repoLimit = named(view1, "githubRepoWatchLimit")
+        var timed = named(view1, "githubTimedRepositories")
+        var live = @INOTIFY@
+        check(watchLimit.visible === live && skipLarge.visible === live,
+          "the watch settings show only with live monitoring: " + watchLimit.visible + " " + skipLarge.visible)
+        check(!repoLimit.visible && !skipLarge.checked, "no size threshold while large repositories aren't skipped")
+        check(!timed.visible, "no timed repositories are named while the status lists none")
+        if (live) {
+          check(watchLimit.value === "8192" && repoLimit.value === "4096", "the watch limits start at their defaults: " + watchLimit.value + " " + repoLimit.value)
+          watchLimit.changed("16384", 1)
+          check(lastSaved(panels[1]).watchLimit === 16384, "the total watch limit is saved as a number: " + JSON.stringify(lastSaved(panels[1]).watchLimit))
+          skipLarge.clicked()
+          check(lastSaved(panels[1]).skipLargeRepos === true && skipLarge.checked && repoLimit.visible,
+            "skipping large repositories is saved and shows the size threshold: " + panels[1].settingsError)
+          repoLimit.changed("2048", 1)
+          check(lastSaved(panels[1]).repoWatchLimit === 2048, "the size threshold is saved as a number: " + JSON.stringify(lastSaved(panels[1]).repoWatchLimit))
+          // The status names the repositories live monitoring leaves to the
+          // refresh interval: a count and their names, and no alert.
+          var statusBefore = service.status
+          var monitoringBefore = service.monitoring
+          var meter = named(view1, "githubWatchUsage")
+          service.monitoring = true
+          service.status = Object.assign({}, statusBefore, { watchUsage: { used: 212, limit: 16384 } })
+          check(meter.visible && meter.text.includes("212"), "Advanced shows the current installed watch count: " + meter.text)
+          service.status = Object.assign({}, statusBefore, { watchUsage: { used: 81, limit: 8192 } })
+          check(!meter.visible, "a sample from the previous watch limit is hidden")
+          service.status = Object.assign({}, statusBefore, { watchUsage: { used: 212, limit: 16384 } })
+          service.monitoring = false
+          check(!meter.visible, "a stopped watcher no longer shows its last usage")
+          service.monitoring = monitoringBefore
+          var warning = named(view1, "githubStatusWarning")
+          var warnedBefore = warning.visible + "|" + service.lastError
+          var checkouts = [Object.assign({ label: "api" }, migrated[0]), { label: "api", path: "/elsewhere/api" }]
+          service.status = Object.assign({}, statusBefore, { repos: checkouts, timedRepositories: [migrated[0].path, "/elsewhere/big"] })
+          check(timed.visible && timed.title === "2 repositories use timed refresh", "the timed repositories are counted: " + timed.title)
+          check(timed.text.split("\n").slice(1).join("|") === ["/elsewhere/big", migrated[0].path].sort().join("|"),
+            "the timed repositories are named: " + timed.text)
+          check(warning.visible + "|" + service.lastError === warnedBefore && panels[1].pageError === "",
+            "timed repositories raise no warning: " + service.lastError + " " + panels[1].pageError)
+          named(view1, "githubManageTrust").clicked()
+          var duplicate = trustRows(view1).find(row => row.repositoryPath === migrated[0].path)
+          check(duplicate && duplicate.description === migrated[0].path, "the trust row identifies the checkout that shares a label with an unlisted repo")
+          view1.closeTrustPage()
+          panels[1].save("refreshIntervalSec", 0)
+          check(timed.title === "2 repositories are refreshed manually", "with timed refresh off they are refreshed manually: " + timed.title)
+          panels[1].save("refreshIntervalSec", 30)
+          service.status = Object.assign({}, statusBefore, { timedRepositories: "x" })
+          check(!timed.visible, "a status without a list of timed repositories names none")
+          service.status = statusBefore
+          skipLarge.clicked()
+          check(lastSaved(panels[1]).skipLargeRepos === false && !repoLimit.visible, "the size threshold hides again with skipping off")
+        }
         // The second revocation arrives before the first local write completes.
         shell.barSavesBeforeTrust = panels[1].bar.saved.length
         panels[1].setTrusted(migrated[0], false)
@@ -245,25 +332,71 @@ ShellRoot {
         panels[1].openSettings()
         check(panels[1].opened && panels[1].editingSettings, "openSettings() on a closed popup lands on Settings")
       } else if (n === 7) {
-        // The popup closes on Settings and opens again (step 8: Esc closes it).
-        panels[1].close()
-        check(!panels[1].editingSettings, "closing the popup leaves Settings")
-        panels[1].open()
+        // The trusted repositories have their own page: Settings only says
+        // how many there are and opens it.
+        var view7 = panels[1].popup.bodyItem
+        var manage = named(view7, "githubManageTrust")
+        check(manage.visible && trustRows(view7).length === 0, "Settings lists no repository itself: " + trustRows(view7).length)
+        check(manage.detail === "1", "Settings counts the trusted repositories: " + manage.detail)
+        manage.clicked()
       } else if (n === 8) {
+        var view8 = panels[1].popup.bodyItem
+        var rows = trustRows(view8)
+        var label = grant.path.split("/").pop()
+        check(!named(view8, "githubSettingsPage").visible, "the trusted repositories replace the general page")
+        check(rows.length === 1 && rows[0].label === label && rows[0].checked && rows[0].enabled
+          && rows[0].description === grant.path + " · not found",
+          "the page lists the approval, which can be removed: " + JSON.stringify(rows.map(function(row) { return [row.label, row.description, row.checked, row.enabled] })))
+        // Typed in the search field (real keys): what doesn't match goes.
+        var search = named(view8, "githubTrustSearch")
+        search.editorItem.forceActiveFocus()
+        // A direct editor change sends textChanged without a typing gesture.
+        search.editorItem.text = "no matching repository"
+        check(trustRows(view8).length === 0, "the visible search text filters after a direct edit")
+        search.editorItem.text = ""
+        check(trustRows(view8).length === 1, "clearing the editor directly restores the row")
+        // A canonical checkout path cannot contain two adjacent slashes.
+        ev.keyClick(Qt.Key_Slash, Qt.NoModifier, -1)
+        ev.keyClick(Qt.Key_Slash, Qt.NoModifier, -1)
+        check(search.text === "//" && trustRows(view8).length === 0 && named(view8, "githubTrustListEmpty").visible,
+          "a search that matches nothing lists nothing: " + search.text + " " + trustRows(view8).length)
+        // Esc empties the search first and stays on the page.
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        check(search.text === "" && view8.managingTrust && trustRows(view8).length === 1, "Esc empties the search and stays: " + search.text)
+        ev.keyClick(Qt.Key_C, Qt.NoModifier, -1)
+        check(trustRows(view8).length === 1, "a search that matches keeps the row: " + search.text)
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        // With no search, Esc goes back to Settings, not out of it (step 9).
+        ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+        check(panels[1].editingSettings && panels[1].opened && !view8.managingTrust, "Esc on the page returns to Settings")
+      } else if (n === 9) {
+        var view9 = panels[1].popup.bodyItem
+        check(named(view9, "githubSettingsPage").visible && trustRows(view9).length === 0, "Settings shows again without the list")
+        // The page opens again with an empty search.
+        named(view9, "githubManageTrust").clicked()
+        check(view9.managingTrust && named(view9, "githubTrustSearch").text === "" && trustRows(view9).length === 1, "the page opens again unfiltered")
+        // The popup closes on that page and opens again (step 11: Esc closes it).
+        panels[1].close()
+        check(!panels[1].editingSettings && !view9.managingTrust, "closing the popup leaves Settings and its trust page")
+        panels[1].open()
+      } else if (n === 10) {
         ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
         check(!panels[1].opened, "Esc closes the popup that was closed on Settings")
         panels[1].openSettings()
         // The folder chooser: the popup is released while the helper's
         // pick-folder runs, then reopens on Settings with its answer.
         var view3 = panels[1].popup.bodyItem
+        var summary = named(view3, "githubFolderSummary")
+        check(summary.visible && summary.title === "~/GitHub", "the saved folder opens as a compact row")
+        summary.clicked()
         shell.folderBefore = collect(view3, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0].text
         view3.browseRequested(0)
         check(!panels[1].opened, "the popup is released for the folder chooser")
-      } else if (n === 9) {
+      } else if (n === 11) {
         check(panels[1].editingSettings, "the folder chooser round trip keeps Settings")
         check(panels[1].settingsError === "@PICK_ERROR@", "the chooser's error is shown: " + panels[1].settingsError)
         var row = collect(panels[1].popup.bodyItem, function(item) { return item.pasteError !== undefined && item.placeholderText === "~/Projects" })[0]
-        check(row.text === shell.folderBefore, "the folder row is unchanged: " + row.text)
+        check(row.visible && row.text === shell.folderBefore, "the folder row is unchanged: " + row.text)
         panels[1].close()
 
         check(Kit.FoamyShared.memberCount("github") === 2, "leader left")
@@ -276,7 +409,7 @@ ShellRoot {
           foldersToScan.push({path: "~/" + component.repeat(8) + i, depth: 0})
         foldersToScan.push({path: shell.migrated[0].path, depth: 0})
         panels[1].settings = Object.assign({}, panels[1].settings, {repositoryFolders: foldersToScan})
-      } else if (n === 10) {
+      } else if (n === 12) {
         check(service.repos.length === 1 && service.repos[0].trusted === false, "the helper scanned the final folder with its approval still revoked")
         panels[1].destroy(); panels[2].destroy()
       } else {

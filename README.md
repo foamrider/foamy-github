@@ -68,13 +68,19 @@ IPC: `omarchy-shell foamy.github open|close|toggle|settings|refresh|status`
 
 ## Settings
 
+Select a repository folder to edit its path and search depth. At depth 0 the plugin checks only that folder.
+Open **Advanced** for live monitoring and the local and remote update intervals. The watch usage meter shows how many directory watches the running helper has installed against its total limit. **Trusted repositories** opens the searchable approval list.
+
 | Setting | Default | |
 |---|---|---|
 | Repository folders | none | Folders to search, each with a search depth of 0 to 5 levels (up to 32 folders) |
 | Detect changes automatically | on | Updates through filesystem notifications (inotify); recommended |
-| Refresh every | 30 seconds | Timed refresh; with automatic detection it is only the fallback. **Off** turns polling off |
+| Watch at most | 8,192 | Maximum directory watches across all repositories. Choose 16,384 for a larger collection |
+| Skip large repositories | off | Use timed refresh for a repository above its own directory threshold, even when the total limit has room |
+| Skip repositories above | 4,096 | Applies when skipping large repositories. Repositories at the threshold still get live updates |
+| Refresh every | 30 seconds | Interval for repositories without live updates. **Off** disables timed local checks. Manual refresh remains available |
 | Fetch remotes every | 15 minutes | Background `git fetch` of every repository |
-| Trusted repositories | none | Shown when a Git LFS repository or a trusted repository is found. See [Per-repository trust](#per-repository-trust) |
+| Trusted repositories | none | Opens a searchable list of Git LFS repositories and saved approvals. See [Per-repository trust](#per-repository-trust) |
 
 Settings save in place (`bar.shell.updateEntryInline`, else `omarchy bar set`).
 A missing or out-of-range value (say, hand-edited) reads as its default.
@@ -91,10 +97,14 @@ a path Git must expand at runtime, a nonstandard submodule Git directory,
 a symlink in a configured input or submodule Git directory, or a hard-linked
 input file uses the broader metadata walk. It watches physical directories
 inside the existing roots.
-Large caches in these repositories can reach the same watch limit and trigger
-timed refresh. New repositories within the search depth are picked up.
+With **Skip large repositories** on, the watch limit for one repository counts
+the directories the plugin would watch, including Git metadata. Settings lists
+the repositories using timed refresh. Each interval checks their status and
+rechecks the size of one in turn. A repository that fits again resumes live
+updates. Manual refresh rechecks all repositories, including when the network is offline. New repositories within
+the search depth are picked up.
 Opening the popup doesn't rescan while monitoring is live. If monitoring
-fails (for example, the watch limit is reached), the panel explains the
+fails (for example, the remaining live repositories exceed the total limit), the panel explains the
 failure and uses the configured timed refresh. It retries monitoring after
 30 seconds, then 1, 2, 4… up to 30 minutes while it keeps failing.
 
@@ -313,11 +323,10 @@ seen.
 - **Trusted:** a quiet **LFS** chip replaces the button. That repository runs its
   own Git config, including LFS, hooks and filters, in automatic checks and
   fetches, so its counts are exact, and Pull all pulls it.
-- **Settings → Trusted repositories** lists every LFS repository found,
+- **Settings → Trusted repositories** opens a list you can search by name or path. It lists every LFS repository found,
   every other repository found that is trusted, and every other saved
   approval, marked "not found" (its checkout is missing, offline or
-  replaced), each with a toggle; the (i) beside the title opens the full
-  explanation inline. A toggle turns trust on only for an LFS repository; for
+  replaced), each with a toggle. The info button next to **How trust works** opens the full explanation. A toggle turns trust on only for an LFS repository; for
   the others it only removes trust (the next Pull all asks again). The
   section is hidden when there is nothing to list.
 
@@ -383,7 +392,7 @@ subset.
 Checks allow 16 MiB of Git output and 15 seconds per status command, with at
 most four commands at once. Folder discovery allows 256 repositories and
 100,000 directory entries within five seconds per traversal. Monitoring allows
-8,192 watches and 32,768 repository-to-directory associations. Shell messages
+8,192 watches by default (optionally 16,384) and 32,768 repository-to-directory associations. Shell messages
 and cached sync state are limited to 8 MiB. Pull requires a clean, non-diverged
 branch with an upstream and is fast-forward only. Works with any Git host.
 
@@ -513,7 +522,7 @@ python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language 
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
 python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
 python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow or failed local save, migration and revocation across a restart
-python3 tests/runtime-watch-limit.py               # real watch limit, timed status and automatic recovery
+python3 tests/runtime-watch-limit.py               # mixed live and timed status, global fallback and recovery
 python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
 python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
 python3 tests/runtime-stored.py                    # invalid shared folder settings and corrupt local approvals are reported and preserved

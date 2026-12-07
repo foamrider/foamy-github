@@ -41,6 +41,10 @@ test('status parser rejects oversized messages, repository lists and invalid row
   const status = repos => JSON.stringify({ok:true, repos})
   const cases = [
     ['a valid row', status([row]), true],
+    ['a malformed watcher acknowledgement', JSON.stringify({ok:true, repos:[], watchRequestComplete:'yes'}), false],
+    ['a reported timed repository', JSON.stringify({ok:true, repos:[row], timedRepositories:['/repo']}), true],
+    ...[['/other'], ['/repo', '/repo'], null, 'repo', [5], Array(257).fill('/repo')].map(value =>
+      ['invalid timed repository list', JSON.stringify({ok:true, repos:[row], timedRepositories:value}), false]),
     ['over 8 MiB', 'x'.repeat(8 * 1024 * 1024 + 1), false],
     ['257 repositories', status(Array(257).fill(row)), false],
     ['a row without its fields', status([{complete:true}]), false],
@@ -64,6 +68,31 @@ test('status parser rejects oversized messages, repository lists and invalid row
       assert.equal(result.ok, false, label)
       assert.ok(typeof result.error === 'string' && result.error !== '', label)
     }
+  }
+})
+
+test('ordinary, legacy and unavailable status have no watch usage', () => {
+  assert.equal(Model.defaultStatus().watchUsage, null)
+  for (const fields of [{}, {timedRepositories:[], watchRequestComplete:true}, {watchUsage:null}]) {
+    const parsed = Model.parseStatus(JSON.stringify({ok:true, ...fields}))
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.watchUsage, null)
+  }
+  const previous = Model.parseStatus('{"ok":true,"watchUsage":{"used":12,"limit":8192}}')
+  assert.equal(Model.unavailableStatus(previous, 'Watcher stopped').watchUsage, null)
+})
+
+test('watch usage stays within the installed count and watch limit bounds', () => {
+  const parse = watchUsage => Model.parseStatus(JSON.stringify({ok:true, watchUsage}))
+  for (const usage of [{used:0, limit:8192}, {used:23, limit:9500}, {used:16384, limit:16384}]) {
+    const parsed = parse(usage)
+    assert.equal(parsed.ok, true)
+    assert.deepEqual(parsed.watchUsage, usage)
+  }
+  for (const usage of [[], '8192', {}, {limit:8192}, {used:0}, {used:-1, limit:8192},
+    {used:8193, limit:8192}, {used:3.5, limit:8192}, {used:'3', limit:8192},
+    {used:1, limit:8191}, {used:1, limit:16385}, {used:1, limit:8192.5}, {used:1, limit:'8192'}]) {
+    assert.equal(parse(usage).ok, false, JSON.stringify(usage))
   }
 })
 

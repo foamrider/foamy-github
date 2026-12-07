@@ -82,10 +82,9 @@ ShellRoot {
   function toggle(name) { return trustToggles().find(function(t) { return t.label === name }) }
   // What the host's inline save would hand the panel back.
   function reflect(changes) { panel.settings = Object.assign({}, panel.settings, changes) }
-  function trustToggles() {
-    return collect(view(), function(i) { return i.label !== undefined && i.checked !== undefined && i.visible && !!i.description
-      && i.description.indexOf("@ROOT@") === 0 })
-  }
+  // The rows of Settings → Trusted repositories, the page openTrust() shows.
+  function trustToggles() { return collect(view(), function(i) { return i.objectName === "githubTrustRow" && i.visible }) }
+  function openTrust() { panel.openSettings(); view().openTrustPage() }
   function finish() {
     if (panel && !restarted)
       check(panel.bar.saved.length === savedBefore, "trust actions must not write to shared preferences")
@@ -297,7 +296,7 @@ ShellRoot {
       change.start('mv "$1" "$2"', ["@ROOT@/zeta", "@PARK@/zeta"])
     } },
     { ready: function() { return change.done }, run: function(service) { service.refresh() } },
-    { ready: function() { return settled() && Plugin.Service.repos.length === 5 }, run: function(service) { panel.openSettings() } },
+    { ready: function() { return settled() && Plugin.Service.repos.length === 5 }, run: function(service) { openTrust() } },
     { ready: function() { return panel.editingSettings && trustToggles().length === 5 }, run: function(service) {
       var toggles = trustToggles()
       check(JSON.stringify(toggles.map(function(t) { return t.label })) === '["alpha","beta","delta","eta","zeta"]'
@@ -318,7 +317,7 @@ ShellRoot {
     } },
     { ready: function() { return gate.done && !store.busy && !toggle("zeta") }, run: function(service) {
       check(hasPins(["alpha","delta","eta"]), "the explicit second removal revoked the missing checkout")
-      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+      panel.closeSettings()
       change.start('mv "$1" "$2"', ["@PARK@/zeta", "@ROOT@/zeta"])
     } },
     { ready: function() { return change.done }, run: function(service) { service.refresh() } },
@@ -366,13 +365,13 @@ ShellRoot {
       check(service.actionStatus === "Pulled 1 repository", "beta pulled: " + service.actionStatus)
       change.start(shell.resetScript, ["@ROOT@/beta"])
     } },
-    { ready: function() { return change.done && settled() }, run: function(service) { panel.openSettings() } },
+    { ready: function() { return change.done && settled() }, run: function(service) { openTrust() } },
     { ready: function() { return panel.editingSettings && toggle("beta") }, run: function(service) {
       toggle("beta").clicked()
       gate.start("ok")
     } },
     { ready: function() { return gate.done && !store.busy && !toggle("beta") }, run: function(service) {
-      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+      panel.closeSettings()
       service.refresh()
     } },
     { ready: function() { return settled() && labels(Plugin.Service.untrustedPullable) === '["beta"]' && keysIn(view()) }, run: function(service) {
@@ -405,14 +404,14 @@ ShellRoot {
       check(idle() && panel.trustPrompt === null && hasPins(["alpha","beta","delta","eta","zeta"])
         && service.operationError === "Trust saved; Pull all didn't start. Try Pull all again.",
         "Esc kept the successful grant and cancelled the pull: " + service.operationError)
-      panel.openSettings()
+      openTrust()
     } },
     { ready: function() { return panel.editingSettings && toggle("beta") }, run: function(service) {
       toggle("beta").clicked()
       gate.start("ok")
     } },
     { ready: function() { return gate.done && !store.busy && !toggle("beta") }, run: function(service) {
-      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
+      panel.closeSettings()
       service.operationErrors = []
     } },
     { ready: function() { return settled() && labels(Plugin.Service.untrustedPullable) === '["beta"]' && keysIn(view()) }, run: function(service) {
