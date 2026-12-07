@@ -295,7 +295,8 @@ ShellRoot {
       reflect({ repositoryFolders: [{ path: "@ROOT@", depth: 2 }] })
       change.start('mv "$1" "$2"', ["@ROOT@/zeta", "@PARK@/zeta"])
     } },
-    { ready: function() { return change.done }, run: function(service) { service.refresh() } },
+    // The grant starts a status scan. Wait for it before requesting a scan of the moved checkout.
+    { ready: function() { return change.done && settled() }, run: function(service) { service.refresh() } },
     { ready: function() { return settled() && Plugin.Service.repos.length === 5 }, run: function(service) { openTrust() } },
     { ready: function() { return panel.editingSettings && trustToggles().length === 5 }, run: function(service) {
       var toggles = trustToggles()
