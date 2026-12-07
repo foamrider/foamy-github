@@ -237,19 +237,19 @@
   },
   "Skip large repositories": "Skip large repositories",
   "Large repositories use timed refresh instead of live monitoring.": "Large repositories use timed refresh instead of live monitoring.",
-  "Large repositories aren't watched. Timed refresh is off, so they update only when you refresh.": "Large repositories aren't watched. Timed refresh is off, so they update only when you refresh.",
+  "Large repositories are checked when you refresh or after a remote fetch.": "Large repositories are checked when you refresh or after a remote fetch.",
   "Skip repositories above": "Skip repositories above",
   "Watched directories in one repository. A repository above this is skipped even when the total limit has room.": "Watched directories in one repository. A repository above this is skipped even when the total limit has room.",
   "%1 repositories use timed refresh": {
     "one": "%1 repository uses timed refresh",
     "other": "%1 repositories use timed refresh"
   },
-  "%1 repositories are refreshed manually": {
-    "one": "%1 repository is refreshed manually",
-    "other": "%1 repositories are refreshed manually"
+  "%1 repositories without live monitoring": {
+    "one": "%1 repository without live monitoring",
+    "other": "%1 repositories without live monitoring"
   },
   "Not watched live; checked on the refresh interval:": "Not watched live; checked on the refresh interval:",
-  "Not watched live, and timed refresh is off; checked when you refresh:": "Not watched live, and timed refresh is off; checked when you refresh:",
+  "Checked when you refresh or after a remote fetch:": "Checked when you refresh or after a remote fetch:",
   "and %1 more": {
     "one": "and %1 more",
     "other": "and %1 more"

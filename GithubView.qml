@@ -172,14 +172,14 @@ PanelKeyCatcher {
   }
   // `source` is the Service or a preview's mock, so it has no static type.
   function timedPaths(source) {
-    return source && source.status ? source.status.timedRepositories : null
+    return source?.monitoring ? source.status?.timedRepositories : null
   }
   // At most this many names in the note; the rest is a count.
   readonly property int timedNamesShown: 12
   readonly property string timedRepositoriesText: {
     var names = timedRepositories.slice(0, timedNamesShown)
     var rest = timedRepositories.length - names.length
-    var lead = timedRefreshOn ? FoamyI18n.t("Not watched live; checked on the refresh interval:") : FoamyI18n.t("Not watched live, and timed refresh is off; checked when you refresh:")
+    var lead = timedRefreshOn ? FoamyI18n.t("Not watched live; checked on the refresh interval:") : FoamyI18n.t("Checked when you refresh or after a remote fetch:")
     return [lead].concat(names, rest > 0 ? [FoamyI18n.tn("and %1 more", rest)] : []).join("\n")
   }
   readonly property string healthText: {
@@ -808,7 +808,7 @@ PanelKeyCatcher {
           visible: root.liveMonitoring
           width: parent.width
           label: FoamyI18n.t("Skip large repositories")
-          description: root.timedRefreshOn ? FoamyI18n.t("Large repositories use timed refresh instead of live monitoring.") : FoamyI18n.t("Large repositories aren't watched. Timed refresh is off, so they update only when you refresh.")
+          description: root.timedRefreshOn ? FoamyI18n.t("Large repositories use timed refresh instead of live monitoring.") : FoamyI18n.t("Large repositories are checked when you refresh or after a remote fetch.")
           checked: root.skipLargeRepos
           onClicked: root.saveRequested("skipLargeRepos", !checked)
         }
@@ -904,7 +904,7 @@ PanelKeyCatcher {
           objectName: "githubTimedRepositories"
           visible: root.liveMonitoring && root.skipLargeRepos && root.timedRepositories.length > 0
           width: parent.width
-          title: root.timedRefreshOn ? FoamyI18n.tn("%1 repositories use timed refresh", root.timedRepositories.length) : FoamyI18n.tn("%1 repositories are refreshed manually", root.timedRepositories.length)
+          title: root.timedRefreshOn ? FoamyI18n.tn("%1 repositories use timed refresh", root.timedRepositories.length) : FoamyI18n.tn("%1 repositories without live monitoring", root.timedRepositories.length)
           text: root.timedRepositoriesText
           onVisibleChanged: if (!visible)
             close()
@@ -1062,8 +1062,10 @@ PanelKeyCatcher {
             edited = true
             folderRows.setProperty(folderRow.index, "path", text)
           }
-          onEditingFinished: if (edited) {
+          // Assistive edits can change the editor value without emitting textEdited.
+          onEditingFinished: if (edited || text !== folderRow.path) {
             edited = false
+            folderRows.setProperty(folderRow.index, "path", text)
             root.foldersEdited(root.folderList())
           }
         }

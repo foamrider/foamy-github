@@ -13,7 +13,7 @@ switched live); a folder edit reaches the bar and trust edits reach local state;
 Settings → Monitoring shows the watch settings only with live monitoring and
 the size threshold only while large repositories are skipped, saves both
 through the Panel, and names the repositories the status leaves to timed
-(or, with timed refresh off, manual) refresh without an alert; the trusted
+refresh without an alert while the watcher is active; the trusted
 repositories are on their own page, opened from Settings: a search narrows
 them, Esc empties the search, then returns to Settings with the keys on the
 button that opened the page;
@@ -240,13 +240,24 @@ ShellRoot {
         // A folder edit goes from the view to the Panel through a `var`
         // signal argument, which Qt 6.12 hands over as a sequence wrapper.
         var savedBefore = bar1.saved.length
-        view1.setFolderPath(0, "relative")
+        var field = collect(view1, item => item.placeholderText === "~/Projects")[0]
+        field.editorItem.forceActiveFocus()
+        ev.keyClick(Qt.Key_R, Qt.NoModifier, -1)
+        ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
         check(panels[1].settingsError === "Use an absolute path or ~/ for every folder." && bar1.saved.length === savedBefore,
           "a relative folder is reported, not saved: " + panels[1].settingsError)
-        view1.setFolderPath(0, "~/GitHub")
+        field.editorItem.selectAll()
+        ev.keyClick(Qt.Key_Slash, Qt.NoModifier, -1)
+        ev.keyClick(Qt.Key_R, Qt.NoModifier, -1)
+        ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1)
+        check(lastSaved(panels[1]).repositoryFolders[0]?.path === "/r", "Enter saves the typed path")
+        savedBefore = bar1.saved.length
+        // Assistive value writes can change the editor without a typing gesture.
+        field.editorItem.text = "~/GitHub"
+        named(view1, "githubFolderSummary").forceActiveFocus()
         var folders = bar1.saved[bar1.saved.length - 1].settings.repositoryFolders
         check(bar1.saved.length === savedBefore + 1 && Array.isArray(folders) && JSON.stringify(folders) === JSON.stringify([{ path: "~/GitHub", depth: 2 }]),
-          "an edited folder is saved as an array: " + panels[1].settingsError + " " + JSON.stringify(folders))
+          "a direct editor write is saved on focus loss: " + panels[1].settingsError + " " + JSON.stringify(folders))
         var args = service.helperArguments()
         check(args[0] === "--folders-json" && args[1] === service.folderArguments && args.indexOf("--local-trust") >= 0
           && args.indexOf("--trust-repository-config") < 0 && args.indexOf("--trusted-json") < 0
@@ -290,11 +301,12 @@ ShellRoot {
           service.status = Object.assign({}, statusBefore, { watchUsage: { used: 212, limit: 16384 } })
           service.monitoring = false
           check(!meter.visible, "a stopped watcher no longer shows its last usage")
-          service.monitoring = monitoringBefore
           var warning = named(view1, "githubStatusWarning")
           var warnedBefore = warning.visible + "|" + service.lastError
           var checkouts = [Object.assign({ label: "api" }, migrated[0]), { label: "api", path: "/elsewhere/api" }]
           service.status = Object.assign({}, statusBefore, { repos: checkouts, timedRepositories: [migrated[0].path, "/elsewhere/big"] })
+          check(!timed.visible, "a stopped watcher no longer names its skipped repositories")
+          service.monitoring = true
           check(timed.visible && timed.title === "2 repositories use timed refresh", "the timed repositories are counted: " + timed.title)
           check(timed.text.split("\n").slice(1).join("|") === ["/elsewhere/big", migrated[0].path].sort().join("|"),
             "the timed repositories are named: " + timed.text)
@@ -305,11 +317,14 @@ ShellRoot {
           check(duplicate && duplicate.description === migrated[0].path, "the trust row identifies the checkout that shares a label with an unlisted repo")
           view1.closeTrustPage()
           panels[1].save("refreshIntervalSec", 0)
-          check(timed.title === "2 repositories are refreshed manually", "with timed refresh off they are refreshed manually: " + timed.title)
+          check(timed.title === "2 repositories without live monitoring" && timed.text.includes("when you refresh or after a remote fetch")
+            && skipLarge.description.includes("when you refresh or after a remote fetch"),
+            "with the local interval off, Settings explains both refresh triggers: " + timed.title + " " + timed.text + " " + skipLarge.description)
           panels[1].save("refreshIntervalSec", 30)
           service.status = Object.assign({}, statusBefore, { timedRepositories: "x" })
           check(!timed.visible, "a status without a list of timed repositories names none")
           service.status = statusBefore
+          service.monitoring = monitoringBefore
           skipLarge.clicked()
           check(lastSaved(panels[1]).skipLargeRepos === false && !repoLimit.visible, "the size threshold hides again with skipping off")
         }

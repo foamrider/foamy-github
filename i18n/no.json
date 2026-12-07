@@ -237,19 +237,19 @@
   },
   "Skip large repositories": "Hopp over store prosjekter",
   "Large repositories use timed refresh instead of live monitoring.": "Store prosjekter bruker tidsstyrt oppdatering i stedet for direkteovervåking.",
-  "Large repositories aren't watched. Timed refresh is off, so they update only when you refresh.": "Store prosjekter overvåkes ikke. Tidsstyrt oppdatering er av, så de oppdateres bare når du oppdaterer.",
+  "Large repositories are checked when you refresh or after a remote fetch.": "Store prosjekter sjekkes når du oppdaterer, eller etter at Git har hentet fra fjernlageret.",
   "Skip repositories above": "Hopp over prosjekter over",
   "Watched directories in one repository. A repository above this is skipped even when the total limit has room.": "Overvåkede mapper i ett prosjekt. Et prosjekt over dette hoppes over selv om den samlede grensen har plass.",
   "%1 repositories use timed refresh": {
     "one": "%1 prosjekt bruker tidsstyrt oppdatering",
     "other": "%1 prosjekter bruker tidsstyrt oppdatering"
   },
-  "%1 repositories are refreshed manually": {
-    "one": "%1 prosjekt oppdateres manuelt",
-    "other": "%1 prosjekter oppdateres manuelt"
+  "%1 repositories without live monitoring": {
+    "one": "%1 prosjekt uten direkteovervåking",
+    "other": "%1 prosjekter uten direkteovervåking"
   },
   "Not watched live; checked on the refresh interval:": "Overvåkes ikke direkte; kontrolleres med oppdateringsintervallet:",
-  "Not watched live, and timed refresh is off; checked when you refresh:": "Overvåkes ikke direkte, og tidsstyrt oppdatering er av; kontrolleres når du oppdaterer:",
+  "Checked when you refresh or after a remote fetch:": "Sjekkes når du oppdaterer, eller etter at Git har hentet fra fjernlageret:",
   "and %1 more": {
     "one": "og %1 til",
     "other": "og %1 til"

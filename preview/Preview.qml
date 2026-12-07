@@ -16,7 +16,7 @@ Item {
   property int settleMs: skipState || trustState ? 1200 : 600
   // Settings → Monitoring with large repositories skipped: the threshold
   // row and the note naming the repositories on timed refresh ("-manual":
-  // timed refresh off, so they refresh by hand).
+  // local refresh interval off).
   readonly property bool skipState: previewState.indexOf("settings-skip") === 0
   // Settings → Trusted repositories, its own page: every row kind,
   // searched ("-search", "-no-match"), or locked by a failed load with
