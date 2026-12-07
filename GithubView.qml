@@ -11,8 +11,9 @@ import "kit/FoamyPrefs.js" as Prefs
 import "kit/FoamyText.js" as FoamyText
 
 // The popup body: header, repository list (one keyboard/pointer cursor) and
-// the settings page. Data comes from `service` (the Service singleton, or a
-// mock in preview/Preview.qml); the Panel owns saving and the folder browser.
+// the settings pages (the general page, and the trusted repositories' own
+// page, opened from it). Data comes from `service` (the Service singleton, or
+// a mock in preview/Preview.qml); the Panel owns saving and the folder browser.
 PanelKeyCatcher {
   id: root
 
@@ -96,9 +97,91 @@ PanelKeyCatcher {
   readonly property bool showPullAll: pullableCount > 0 || (!!service && service.pullingAll)
   readonly property int pullAllStop: showPullAll ? stops.count : -1
   readonly property int settingsStop: stops.count + (showPullAll ? 1 : 0)
-  readonly property int refreshStop: settingsStop + 1
+  readonly property int watchSettingsStop: watchLimitWarning ? settingsStop + 1 : -1
+  readonly property int refreshStop: settingsStop + (watchLimitWarning ? 2 : 1)
   property var trustedList: []
   readonly property var trustRepositories: Model.trustListRepos(allRepositories, trustedList)
+  // Settings has two pages: the general one, and the trusted repositories'
+  // (searchable). The second opens from the first and Back or Esc returns
+  // there; Settings always opens on the general page.
+  property bool managingTrust: false
+  property bool advancedExpanded: false
+  property int expandedFolder: -1
+  readonly property var shownTrustRepositories: {
+    var query = trustSearch.text.trim().toLowerCase()
+    if (query === "")
+      return trustRepositories
+    return trustRepositories.filter(function (repo) {
+      return String(repo.label).toLowerCase().indexOf(query) >= 0 || String(repo.path).toLowerCase().indexOf(query) >= 0
+    })
+  }
+  // Include all discovered checkouts and saved approvals whose checkout is missing.
+  readonly property var sharedLabels: {
+    var seen = Object.create(null), shared = Object.create(null)
+    var missing = trustRepositories.filter(repo => repo.missing === true)
+    var repositories = (allRepositories || []).concat(missing)
+    repositories.forEach(function (repo) {
+      var label = String(repo.label)
+      if (seen[label] !== undefined && seen[label] !== repo.path)
+        shared[label] = true
+      seen[label] = repo.path
+    })
+    return shared
+  }
+  readonly property int trustedCount: trustRepositories.filter(function (repo) {
+    return Model.isTrusted(root.trustedList, repo)
+  }).length
+  readonly property int savedWatchLimit: Prefs.value(Schema.fields, settings, "watchLimit")
+  readonly property var watchUsage: currentWatchUsage(service)
+  readonly property bool watchLimitWarning: hasWatchLimitWarning(service)
+
+  function currentWatchUsage(source) {
+    const usage = source?.status?.watchUsage
+    if (!liveMonitoring || !source?.monitoring || usage?.limit !== savedWatchLimit || !Number.isInteger(usage.used) || usage.used < 0 || usage.used > usage.limit)
+      return null
+    return usage
+  }
+
+  function hasWatchLimitWarning(source) {
+    const detail = "Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders."
+    return !!source?.watchFailed && source.watchDetail === Model.WATCH_STOPPED + detail && source.lastError.endsWith(FoamyI18n.t(detail))
+  }
+  readonly property bool liveMonitoring: Prefs.value(Schema.fields, settings, "inotifyEnabled") === true
+  readonly property bool skipLargeRepos: Prefs.value(Schema.fields, settings, "skipLargeRepos") === true
+  readonly property bool timedRefreshOn: Number(Prefs.value(Schema.fields, settings, "refreshIntervalSec")) > 0
+  // The repositories live monitoring leaves to the refresh interval (the
+  // status lists their paths), by label; a path no found repository has
+  // shows as it is. Not a failure: the settings page names them in a note.
+  readonly property var timedRepositories: {
+    var paths = timedPaths(service)
+    if (!Array.isArray(paths))
+      return []
+    var labels = {}
+    var found = allRepositories || []
+    found.forEach(function (repo) {
+      if (repo && !root.sharedLabels[repo.label])
+        labels[String(repo.path)] = String(repo.label)
+    })
+    return paths.filter(function (path) {
+      return typeof path === "string" && path !== ""
+    }).map(function (path) {
+      return labels[path] !== undefined ? labels[path] : path
+    }).sort(function (a, b) {
+      return a.toLowerCase() < b.toLowerCase() ? -1 : 1
+    })
+  }
+  // `source` is the Service or a preview's mock, so it has no static type.
+  function timedPaths(source) {
+    return source?.monitoring ? source.status?.timedRepositories : null
+  }
+  // At most this many names in the note; the rest is a count.
+  readonly property int timedNamesShown: 12
+  readonly property string timedRepositoriesText: {
+    var names = timedRepositories.slice(0, timedNamesShown)
+    var rest = timedRepositories.length - names.length
+    var lead = timedRefreshOn ? FoamyI18n.t("Not watched live; checked on the refresh interval:") : FoamyI18n.t("Checked when you refresh or after a remote fetch:")
+    return [lead].concat(names, rest > 0 ? [FoamyI18n.tn("and %1 more", rest)] : []).join("\n")
+  }
   readonly property string healthText: {
     if (!service)
       return ""
@@ -124,10 +207,10 @@ PanelKeyCatcher {
   readonly property string lastSyncText: FoamyI18n.t("Last remote sync %1", [Model.relativeTime(sync.lastSuccess, now, FoamyI18n.t)])
 
   implicitWidth: FoamyStyle.popupWidth
-  implicitHeight: editingSettings ? settingsPage.implicitHeight : prompting ? trustPage.implicitHeight : list.contentHeight
+  implicitHeight: editingSettings ? (managingTrust ? trustListPage.implicitHeight : settingsPage.implicitHeight) : prompting ? trustPage.implicitHeight : list.contentHeight
   blocked: editingSettings || prompting
 
-  // rows (+ LFS, trust), pull all, settings, refresh
+  // Rows (+ LFS, trust), Pull all, Settings, a watch-limit shortcut, Refresh.
   FoamyCursor {
     id: cursor
     count: root.refreshStop + 1
@@ -169,10 +252,37 @@ PanelKeyCatcher {
       root.forceActiveFocus()
   }
   // When Settings hides, FoamyPopup gives the keys back to this view.
-  onEditingSettingsChanged: if (editingSettings) {
-    loadFolders()
-    settingsPage.resetScroll()
-    Qt.callLater(settingsPage.focusBack)
+  onEditingSettingsChanged: {
+    managingTrust = false
+    if (editingSettings) {
+      advancedExpanded = false
+      // The portal can reopen Settings. Keep its draft and index until the reply is applied.
+      if (!browsing)
+        loadFolders()
+      settingsPage.resetScroll()
+      Qt.callLater(settingsPage.focusBack)
+    }
+  }
+  onManagingTrustChanged: {
+    if (!editingSettings)
+      return
+    if (managingTrust) {
+      trustSearch.clear()
+      trustListPage.resetScroll()
+      Qt.callLater(trustListPage.focusBack)
+    } else
+      Qt.callLater(function () {
+        if (settingsPage.visible)
+          manageTrustButton.forceActiveFocus()
+      })
+  }
+
+  function openTrustPage() {
+    if (editingSettings)
+      managingTrust = true
+  }
+  function closeTrustPage() {
+    managingTrust = false
   }
 
   Connections {
@@ -189,7 +299,7 @@ PanelKeyCatcher {
       var row = root.rowForStop(cursor.index)
       if (row >= 0)
         list.positionViewAtIndex(row, ListView.Contain)
-      else if (cursor.index === root.settingsStop || cursor.index === root.pullAllStop)
+      else if (cursor.index === root.settingsStop || cursor.index === root.watchSettingsStop || cursor.index === root.pullAllStop)
         list.positionViewAtBeginning()
       else if (cursor.index === root.refreshStop)
         list.positionViewAtEnd()
@@ -226,9 +336,16 @@ PanelKeyCatcher {
   function showRefreshCursor() {
     cursor.hover(refreshStop)
   }
-  // Preview: scroll Settings to its end (the trust section, when shown).
-  function showSettingsEnd() {
-    settingsPage.keepVisible(trustSection.visible ? trustSection : refreshSection)
+  // Preview: the note that names the repositories on timed refresh, open.
+  function showTimedRepositories() {
+    advancedExpanded = true
+    if (timedNote.visible)
+      timedNote.open()
+  }
+  // Preview: the trusted repositories' page, searched for `query`.
+  function showTrustSearch(query) {
+    openTrustPage()
+    trustSearch.text = query
   }
 
   // byKeys: a key activated it (Enter), not the pointer.
@@ -253,8 +370,19 @@ PanelKeyCatcher {
         service.fetch()
     } else if (index === settingsStop)
       root.settingsRequested()
+    else if (index === watchSettingsStop && watchLimitWarning)
+      openWatchSettings()
     else if (index === pullAllStop)
       pullAll()
+  }
+
+  function openWatchSettings() {
+    settingsRequested()
+    advancedExpanded = true
+    Qt.callLater(function () {
+      if (settingsPage.visible && root.advancedExpanded)
+        advancedButton.forceActiveFocus()
+    })
   }
 
   // The Panel asks first when Pull all would meet untrusted repositories.
@@ -288,15 +416,11 @@ PanelKeyCatcher {
 
   function loadFolders() {
     var result = Model.parseFolderRows(Model.repositoryFolders(root.settings))
+    expandedFolder = -1
     folderRows.clear()
     if (!result.error)
       result.folders.forEach(function (folder) {
         folderRows.append(folder)
-      })
-    if (folderRows.count === 0)
-      folderRows.append({
-        path: "",
-        depth: 2
       })
   }
 
@@ -315,29 +439,62 @@ PanelKeyCatcher {
   }
 
   function setFolderPath(index, path) {
-    if (index < 0 || index >= folderRows.count)
+    // A failed save can reload the rows while the portal is open. Its old
+    // index must never replace a different folder in the restored list.
+    if (index !== expandedFolder || index < 0 || index >= folderRows.count)
       return
     folderRows.setProperty(index, "path", path)
     root.foldersEdited(folderList())
-    Qt.callLater(function () {
-      var row = folderRepeater.itemAt(index)
-      if (row)
-        row.focusPath()
-    })
+    openFolder(index)
   }
 
+  function openFolder(index) {
+    if (index < 0 || index >= folderRows.count)
+      return
+    expandedFolder = index
+    Qt.callLater(focusFolder)
+  }
+
+  function focusFolder() {
+    const row = folderRepeater.itemAt(expandedFolder) as FolderEditor
+    if (row && settingsPage.visible && !browsing)
+      row.pathInput.forceActiveFocus()
+  }
+
+  // The portal closes the popup even when the user cancels. Restore the
+  // same editor when the panel is open and the picker releases the controls.
+  onBrowsingChanged: if (!browsing && editingSettings)
+    Qt.callLater(focusFolder)
+
   function addFolder() {
+    for (let i = 0; i < folderRows.count; ++i) {
+      if (folderRows.get(i).path.trim() === "") {
+        openFolder(i)
+        return
+      }
+    }
     if (folderRows.count >= 32)
       return
     folderRows.append({
       path: "",
       depth: 2
     })
-    Qt.callLater(function () {
-      var row = folderRepeater.itemAt(folderRows.count - 1)
-      if (row)
-        row.focusPath()
-    })
+    openFolder(folderRows.count - 1)
+  }
+
+  function removeFolder(index) {
+    expandedFolder = -1
+    folderRows.remove(index)
+    foldersEdited(folderList())
+    const next = folderRepeater.itemAt(Math.min(index, folderRows.count - 1)) as FolderEditor
+    if (next)
+      next.summary.forceActiveFocus()
+    else
+      addFolderButton.forceActiveFocus()
+  }
+
+  function depthLabel(depth) {
+    return depth === 0 ? FoamyI18n.t("Only this folder") : FoamyI18n.tn("%1 levels", depth)
   }
 
   // ---- repository list ------------------------------------------------------------
@@ -452,6 +609,17 @@ PanelKeyCatcher {
         font.pixelSize: FoamyStyle.font.bodySmall
         Accessible.role: root.service && root.service.lastError !== "" ? Accessible.AlertMessage : Accessible.StaticText
       }
+      FoamyButton {
+        objectName: "githubWatchSettings"
+        visible: root.watchLimitWarning
+        x: FoamyStyle.padding
+        text: FoamyI18n.t("Open advanced settings")
+        hasCursor: cursor.at(root.watchSettingsStop)
+        cursorByKeys: cursor.byKeys
+        onHoveredChanged: if (hovered)
+          cursor.hover(root.watchSettingsStop)
+        onClicked: root.openWatchSettings()
+      }
     }
 
     delegate: Item {
@@ -517,7 +685,8 @@ PanelKeyCatcher {
   // ---- settings -------------------------------------------------------------------
   FoamySettingsPage {
     id: settingsPage
-    visible: root.editingSettings
+    objectName: "githubSettingsPage"
+    visible: root.editingSettings && !root.managingTrust
     width: parent.width
     height: parent.height
     saving: root.saving
@@ -529,81 +698,17 @@ PanelKeyCatcher {
     FoamySettingsSection {
       width: parent.width
       title: FoamyI18n.t("Repository folders")
-      description: FoamyI18n.t("Folders to search for Git repositories, and how many levels deep.")
 
       Repeater {
         id: folderRepeater
         model: folderRows
-        RowLayout {
-          id: folderRow
-          required property int index
-          required property string path
-          required property int depth
-          function focusPath() {
-            folderPath.forceActiveFocus()
-          }
+        FolderEditor {
           width: parent.width
-          spacing: FoamyStyle.gap
-          enabled: !root.browsing && !root.foldersLocked
-
-          FoamyAction {
-            iconName: "folder"
-            focusable: true
-            tooltipText: FoamyI18n.t("Browse for folder")
-            foreground: FoamyPalette.secondaryText
-            onClicked: root.browseRequested(folderRow.index)
-          }
-          SafeTextField {
-            id: folderPath
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            implicitHeight: FoamyStyle.controlHeight
-            text: folderRow.path
-            placeholderText: "~/Projects"
-            translate: FoamyI18n.t
-            Accessible.name: FoamyI18n.t("Repository folder %1", [folderRow.index + 1])
-            onPasteErrorChanged: if (pasteError !== "")
-              root.settingsErrorReported(FoamyI18n.t(pasteError))
-            onTextEdited: folderRows.setProperty(folderRow.index, "path", text)
-            onEditingFinished: root.foldersEdited(root.folderList())
-            onInputActiveFocusChanged: if (inputActiveFocus)
-              settingsPage.keepVisible(folderRow)
-          }
-          FoamyDropdown {
-            Layout.preferredWidth: Style.space(96)
-            showLabel: false
-            label: FoamyI18n.t("Scan levels for %1", [folderRow.path])
-            value: String(folderRow.depth)
-            options: [0, 1, 2, 3, 4, 5].map(function (depth) {
-              return {
-                value: String(depth),
-                label: FoamyI18n.tn("%1 levels", depth)
-              }
-            })
-            onChanged: function (value) {
-              folderRows.setProperty(folderRow.index, "depth", Number(value))
-              root.foldersEdited(root.folderList())
-            }
-          }
-          FoamyAction {
-            iconName: "trash"
-            focusable: true
-            destructive: true
-            tooltipText: FoamyI18n.t("Remove folder")
-            foreground: FoamyPalette.secondaryText
-            onClicked: {
-              folderRows.remove(folderRow.index)
-              if (folderRows.count === 0)
-                folderRows.append({
-                  path: "",
-                  depth: 2
-                })
-              root.foldersEdited(root.folderList())
-            }
-          }
         }
       }
       FoamyButton {
+        id: addFolderButton
+        objectName: "githubAddFolder"
         iconName: "plus"
         text: FoamyI18n.t("Add folder")
         focusable: true
@@ -613,102 +718,465 @@ PanelKeyCatcher {
       }
     }
 
-    FoamySettingsSection {
-      id: refreshSection
+    Rectangle {
       width: parent.width
-      title: FoamyI18n.t("Refresh")
-      FoamyToggle {
+      height: FoamyStyle.borderWidth
+      color: FoamyPalette.divider
+    }
+    Column {
+      width: parent.width
+      spacing: FoamyStyle.gap
+
+      SettingsRow {
+        id: advancedButton
+        objectName: "githubAdvanced"
         width: parent.width
-        label: FoamyI18n.t("Detect changes automatically")
-        description: FoamyI18n.t("Recommended. Watches the repositories for changes.")
-        checked: Prefs.value(Schema.fields, root.settings, "inotifyEnabled")
-        onClicked: root.saveRequested("inotifyEnabled", !checked)
-      }
-      FoamyDropdown {
-        width: parent.width
-        compact: true
-        label: Prefs.value(Schema.fields, root.settings, "inotifyEnabled") ? FoamyI18n.t("Fallback refresh every") : FoamyI18n.t("Refresh every")
-        value: String(Prefs.value(Schema.fields, root.settings, "refreshIntervalSec"))
-        // A pick the queue refuses gives way at once.
-        queue: root.queue
-        queueKey: "refreshIntervalSec"
-        options: [
-          {
-            value: "0",
-            label: FoamyI18n.t("Off")
-          },
-          {
-            value: "10",
-            label: FoamyI18n.tn("%1 seconds", 10)
-          },
-          {
-            value: "30",
-            label: FoamyI18n.tn("%1 seconds", 30)
-          },
-          {
-            value: "60",
-            label: FoamyI18n.tn("%1 minutes", 1)
-          },
-          {
-            value: "300",
-            label: FoamyI18n.tn("%1 minutes", 5)
-          }
-        ]
-        onChanged: function (value) {
-          root.saveRequested("refreshIntervalSec", Number(value))
+        title: FoamyI18n.t("Advanced")
+        subtitle: FoamyI18n.t("Monitoring and update intervals")
+        Accessible.expandable: true
+        Accessible.expanded: root.advancedExpanded
+        onClicked: {
+          forceActiveFocus()
+          root.advancedExpanded = !root.advancedExpanded
         }
       }
-      FoamyDropdown {
+      Column {
+        visible: root.advancedExpanded
+        spacing: FoamyStyle.gap
+        objectName: "githubMonitoringSection"
         width: parent.width
-        compact: true
-        label: FoamyI18n.t("Fetch remotes every")
-        value: String(Prefs.value(Schema.fields, root.settings, "fetchIntervalSec"))
-        queue: root.queue
-        queueKey: "fetchIntervalSec"
-        options: [
-          {
-            value: "300",
-            label: FoamyI18n.tn("%1 minutes", 5)
-          },
-          {
-            value: "900",
-            label: FoamyI18n.tn("%1 minutes", 15)
-          },
-          {
-            value: "1800",
-            label: FoamyI18n.tn("%1 minutes", 30)
-          },
-          {
-            value: "3600",
-            label: FoamyI18n.tn("%1 hours", 1)
+        FoamyToggle {
+          width: parent.width
+          label: FoamyI18n.t("Detect changes automatically")
+          checked: root.liveMonitoring
+          onClicked: root.saveRequested("inotifyEnabled", !checked)
+        }
+        // The watch settings mean something only with live monitoring on.
+        FoamyDropdown {
+          objectName: "githubWatchLimit"
+          visible: root.liveMonitoring
+          width: parent.width
+          compact: true
+          label: FoamyI18n.t("Watch at most")
+          description: root.watchUsage ? "" : FoamyI18n.t("In total, across all repositories.")
+          value: String(root.savedWatchLimit)
+          queue: root.queue
+          queueKey: "watchLimit"
+          options: [8192, 16384].map(function (count) {
+            return {
+              value: String(count),
+              label: FoamyI18n.tn("%1 directories", count, [FoamyI18n.number(count)])
+            }
+          })
+          onChanged: function (value) {
+            root.saveRequested("watchLimit", Number(value))
           }
-        ]
-        onChanged: function (value) {
-          root.saveRequested("fetchIntervalSec", Number(value))
+        }
+        Column {
+          id: usageMeter
+          objectName: "githubWatchUsage"
+          readonly property string text: root.watchUsage ? FoamyI18n.t("%1 of %2 directory watches in use", [FoamyI18n.number(root.watchUsage.used), FoamyI18n.number(root.watchUsage.limit)]) : ""
+          visible: root.watchUsage !== null
+          width: parent.width
+          spacing: FoamyStyle.gapSmall
+          Text {
+            width: parent.width
+            text: usageMeter.text
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignLeft
+            color: FoamyPalette.secondaryText
+            font.family: FoamyStyle.fontFamily
+            font.pixelSize: FoamyStyle.font.bodySmall
+          }
+          Rectangle {
+            width: parent.width
+            height: FoamyStyle.gapSmall
+            radius: FoamyStyle.pillRadius(height)
+            color: FoamyPalette.border
+            Rectangle {
+              anchors.left: parent.left
+              width: root.watchUsage ? parent.width * root.watchUsage.used / root.watchUsage.limit : 0
+              height: parent.height
+              radius: parent.radius
+              color: FoamyPalette.info
+            }
+          }
+        }
+        FoamyToggle {
+          objectName: "githubSkipLargeRepos"
+          visible: root.liveMonitoring
+          width: parent.width
+          label: FoamyI18n.t("Skip large repositories")
+          description: root.timedRefreshOn ? FoamyI18n.t("Large repositories use timed refresh instead of live monitoring.") : FoamyI18n.t("Large repositories are checked when you refresh or after a remote fetch.")
+          checked: root.skipLargeRepos
+          onClicked: root.saveRequested("skipLargeRepos", !checked)
+        }
+        // The size that counts as large: shown (and applied) only while
+        // large repositories are skipped.
+        FoamyDropdown {
+          objectName: "githubRepoWatchLimit"
+          visible: root.liveMonitoring && root.skipLargeRepos
+          width: parent.width
+          compact: true
+          label: FoamyI18n.t("Skip repositories above")
+          description: FoamyI18n.t("Watched directories in one repository. A repository above this is skipped even when the total limit has room.")
+          value: String(Prefs.value(Schema.fields, root.settings, "repoWatchLimit"))
+          queue: root.queue
+          queueKey: "repoWatchLimit"
+          options: [1024, 2048, 4096, 8192].map(function (count) {
+            return {
+              value: String(count),
+              label: FoamyI18n.tn("%1 directories", count, [FoamyI18n.number(count)])
+            }
+          })
+          onChanged: function (value) {
+            root.saveRequested("repoWatchLimit", Number(value))
+          }
+        }
+        FoamyDropdown {
+          width: parent.width
+          compact: true
+          label: root.liveMonitoring && !root.skipLargeRepos ? FoamyI18n.t("Fallback refresh every") : FoamyI18n.t("Refresh every")
+          value: String(Prefs.value(Schema.fields, root.settings, "refreshIntervalSec"))
+          // A pick the queue refuses gives way at once.
+          queue: root.queue
+          queueKey: "refreshIntervalSec"
+          options: [
+            {
+              value: "0",
+              label: FoamyI18n.t("Off")
+            },
+            {
+              value: "10",
+              label: FoamyI18n.tn("%1 seconds", 10)
+            },
+            {
+              value: "30",
+              label: FoamyI18n.tn("%1 seconds", 30)
+            },
+            {
+              value: "60",
+              label: FoamyI18n.tn("%1 minutes", 1)
+            },
+            {
+              value: "300",
+              label: FoamyI18n.tn("%1 minutes", 5)
+            }
+          ]
+          onChanged: function (value) {
+            root.saveRequested("refreshIntervalSec", Number(value))
+          }
+        }
+        FoamyDropdown {
+          width: parent.width
+          compact: true
+          label: FoamyI18n.t("Fetch remotes every")
+          value: String(Prefs.value(Schema.fields, root.settings, "fetchIntervalSec"))
+          queue: root.queue
+          queueKey: "fetchIntervalSec"
+          options: [
+            {
+              value: "300",
+              label: FoamyI18n.tn("%1 minutes", 5)
+            },
+            {
+              value: "900",
+              label: FoamyI18n.tn("%1 minutes", 15)
+            },
+            {
+              value: "1800",
+              label: FoamyI18n.tn("%1 minutes", 30)
+            },
+            {
+              value: "3600",
+              label: FoamyI18n.tn("%1 hours", 1)
+            }
+          ]
+          onChanged: function (value) {
+            root.saveRequested("fetchIntervalSec", Number(value))
+          }
+        }
+        // Live monitoring with some repositories left to the refresh interval
+        // is a normal state, not a warning: a count, and their names in a note.
+        FoamyInfoNote {
+          id: timedNote
+          objectName: "githubTimedRepositories"
+          visible: root.liveMonitoring && root.skipLargeRepos && root.timedRepositories.length > 0
+          width: parent.width
+          title: root.timedRefreshOn ? FoamyI18n.tn("%1 repositories use timed refresh", root.timedRepositories.length) : FoamyI18n.tn("%1 repositories without live monitoring", root.timedRepositories.length)
+          text: root.timedRepositoriesText
+          onVisibleChanged: if (!visible)
+            close()
         }
       }
     }
 
-    // Per-repository trust: the Git LFS repositories (trust is turned on
-    // here) and every other trusted repository found (trust is only removed
-    // here; Pull all asks for it). The long explanation is the section's (i)
-    // note, not a tooltip.
-    FoamySettingsSection {
-      id: trustSection
+    Item {
+      objectName: "githubTrustSection"
       width: parent.width
-      visible: root.trustRepositories.length > 0
-      title: FoamyI18n.t("Trusted repositories")
+      implicitHeight: manageTrustButton.implicitHeight
+
+      SettingsRow {
+        id: manageTrustButton
+        objectName: "githubManageTrust"
+        width: parent.width
+        title: FoamyI18n.t("Trusted repositories")
+        detail: FoamyI18n.number(root.trustedCount)
+        onClicked: root.openTrustPage()
+      }
+    }
+  }
+
+  component SettingsRow: Item {
+    id: button
+    required property string title
+    property string subtitle: ""
+    property string detail: ""
+    property string leadingIcon: ""
+    signal clicked
+    implicitHeight: Math.max(FoamyStyle.rowHeight + FoamyStyle.gapSmall, labels.implicitHeight + FoamyStyle.gap * 2)
+    activeFocusOnTab: enabled
+    opacity: enabled ? 1 : FoamyStyle.disabledOpacity
+    Keys.onReturnPressed: clicked()
+    Keys.onEnterPressed: clicked()
+    Keys.onSpacePressed: clicked()
+    Accessible.role: Accessible.Button
+    Accessible.onPressAction: if (enabled)
+      clicked()
+    Accessible.name: title
+    Accessible.description: [subtitle, detail].filter(value => value !== "").join(" · ")
+
+    FoamyCursorSurface {
+      x: -FoamyStyle.gap
+      width: parent.width + FoamyStyle.gap * 2
+      height: parent.height
+      hasCursor: button.activeFocus || rowHover.hovered
+      byKeys: button.activeFocus
+      onClicked: button.clicked()
+      HoverHandler {
+        id: rowHover
+      }
+    }
+    RowLayout {
+      anchors.fill: parent
+      spacing: FoamyStyle.gap
+
+      FoamyIcon {
+        visible: button.leadingIcon !== ""
+        Layout.preferredWidth: FoamyStyle.iconSize
+        Layout.preferredHeight: FoamyStyle.iconSize
+        name: button.leadingIcon
+        color: FoamyPalette.secondaryText
+      }
+      Column {
+        id: labels
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        Text {
+          width: parent.width
+          text: button.title
+          textFormat: Text.PlainText
+          elide: Text.ElideMiddle
+          horizontalAlignment: Text.AlignLeft
+          color: FoamyPalette.text
+          font.family: FoamyStyle.fontFamily
+          font.pixelSize: FoamyStyle.font.subtitle
+        }
+        Text {
+          visible: button.subtitle !== ""
+          width: parent.width
+          text: button.subtitle
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          horizontalAlignment: Text.AlignLeft
+          color: FoamyPalette.secondaryText
+          font.family: FoamyStyle.fontFamily
+          font.pixelSize: FoamyStyle.font.bodySmall
+        }
+      }
+      Text {
+        visible: button.detail !== ""
+        text: button.detail
+        textFormat: Text.PlainText
+        color: FoamyPalette.secondaryText
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.bodySmall
+      }
+      FoamyIcon {
+        Layout.preferredWidth: FoamyStyle.iconSize
+        Layout.preferredHeight: FoamyStyle.iconSize
+        name: button.Accessible.expanded ? "chevron-down" : "chevron-right"
+        color: FoamyPalette.secondaryText
+      }
+    }
+  }
+
+  component FolderEditor: Column {
+    id: folderRow
+    required property int index
+    required property string path
+    required property int depth
+    readonly property alias pathInput: folderPath
+    readonly property alias summary: folderSummary
+    spacing: FoamyStyle.gapSmall
+    enabled: !root.browsing && !root.foldersLocked
+
+    SettingsRow {
+      id: folderSummary
+      objectName: "githubFolderSummary"
+      width: parent.width
+      leadingIcon: "folder"
+      title: folderRow.path || FoamyI18n.t("Repository folder %1", [folderRow.index + 1])
+      detail: root.depthLabel(folderRow.depth)
+      Accessible.expandable: true
+      Accessible.expanded: root.expandedFolder === folderRow.index
+      onClicked: {
+        if (root.expandedFolder === folderRow.index) {
+          forceActiveFocus()
+          root.expandedFolder = -1
+        } else
+          root.openFolder(folderRow.index)
+      }
+    }
+    Column {
+      visible: root.expandedFolder === folderRow.index
+      width: parent.width
+      spacing: FoamyStyle.gapSmall
+      RowLayout {
+        width: parent.width
+        spacing: FoamyStyle.gap
+        SafeTextField {
+          id: folderPath
+          property bool edited: false
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          implicitHeight: FoamyStyle.controlHeight
+          text: folderRow.path
+          placeholderText: "~/Projects"
+          translate: FoamyI18n.t
+          Accessible.name: FoamyI18n.t("Repository folder %1", [folderRow.index + 1])
+          onPasteErrorChanged: if (pasteError !== "")
+            root.settingsErrorReported(FoamyI18n.t(pasteError))
+          onTextEdited: {
+            edited = true
+            folderRows.setProperty(folderRow.index, "path", text)
+          }
+          // Assistive edits can change the editor value without emitting textEdited.
+          onEditingFinished: if (edited || text !== folderRow.path) {
+            edited = false
+            folderRows.setProperty(folderRow.index, "path", text)
+            root.foldersEdited(root.folderList())
+          }
+        }
+        FoamyAction {
+          iconName: "folder"
+          focusable: true
+          tooltipText: FoamyI18n.t("Browse for folder")
+          foreground: FoamyPalette.secondaryText
+          onClicked: root.browseRequested(folderRow.index)
+        }
+        FoamyAction {
+          iconName: "trash"
+          focusable: true
+          destructive: true
+          tooltipText: FoamyI18n.t("Remove folder")
+          foreground: FoamyPalette.secondaryText
+          onClicked: root.removeFolder(folderRow.index)
+        }
+      }
+      FoamyDropdown {
+        width: parent.width
+        compact: true
+        label: FoamyI18n.t("Scan depth")
+        value: String(folderRow.depth)
+        options: [0, 1, 2, 3, 4, 5].map(function (depth) {
+          return {
+            value: String(depth),
+            label: root.depthLabel(depth)
+          }
+        })
+        onChanged: function (value) {
+          folderRows.setProperty(folderRow.index, "depth", Number(value))
+          root.foldersEdited(root.folderList())
+        }
+      }
+    }
+  }
+
+  // ---- trusted repositories ---------------------------------------------------------
+  // Built like a settings page, with the general page's error line and
+  // Retry (a trust change fails here): the Git LFS repositories (trust is
+  // turned on here) and every other trusted repository found (trust is only
+  // removed here; Pull all asks for it). Back or Esc returns to Settings.
+  // The long explanation is the section's (i) note, not a tooltip.
+  FoamySettingsPage {
+    id: trustListPage
+    objectName: "githubTrustListPage"
+    visible: root.editingSettings && root.managingTrust
+    width: parent.width
+    height: parent.height
+    title: FoamyI18n.t("Trusted repositories")
+    saving: root.saving
+    error: root.settingsError
+    retryable: root.retryable
+    onBack: root.closeTrustPage()
+    onRetry: root.retryRequested()
+
+    FoamySettingsSection {
+      id: trustListSection
+      width: parent.width
+      title: FoamyI18n.t("How trust works")
       description: FoamyI18n.t("Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.")
       info: FoamyI18n.t("Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.")
+
+      // Esc empties a search first; with none, it goes back like anywhere
+      // else on the page.
+      SafeTextField {
+        id: trustSearch
+        objectName: "githubTrustSearch"
+        visible: root.trustRepositories.length > 0
+        width: parent.width
+        implicitHeight: FoamyStyle.controlHeight
+        placeholderText: FoamyI18n.t("Search repositories")
+        translate: FoamyI18n.t
+        Accessible.name: FoamyI18n.t("Search repositories")
+        onPasteErrorChanged: if (pasteError !== "")
+          root.settingsErrorReported(FoamyI18n.t(pasteError))
+        onKeyPressed: function (event) {
+          if (event.key === Qt.Key_Escape && trustSearch.text !== "") {
+            trustSearch.clear()
+            event.accepted = true
+          }
+        }
+      }
+      Text {
+        objectName: "githubTrustListEmpty"
+        visible: root.shownTrustRepositories.length === 0
+        width: parent.width
+        text: root.trustRepositories.length === 0 ? FoamyI18n.t("No trusted or Git LFS repositories") : FoamyI18n.t("No repositories match")
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignLeft
+        color: FoamyPalette.mutedText
+        font.family: FoamyStyle.fontFamily
+        font.pixelSize: FoamyStyle.font.bodySmall
+      }
+      // One line per repository. The path shows only where the label alone
+      // doesn't say which one it is: a label two of them share, or a saved
+      // approval whose checkout isn't found.
       Repeater {
-        model: root.trustRepositories
+        model: trustListPage.visible ? root.shownTrustRepositories : []
         FoamyToggle {
           required property var modelData
-          width: trustSection.width
+          readonly property string repositoryPath: String(modelData.path)
+          objectName: "githubTrustRow"
+          width: trustListSection.width
           label: String(modelData.label)
-          description: modelData.missing === true ? FoamyI18n.t("%1 · not found", [String(modelData.path)]) : modelData.identity ? String(modelData.path) : FoamyI18n.t("Trust isn't available for this repository's filesystem.")
+          description: modelData.missing === true ? FoamyI18n.t("%1 · not found", [repositoryPath]) : !modelData.identity ? FoamyI18n.t("Trust isn't available for this repository's filesystem.") : root.sharedLabels[label] === true ? repositoryPath : ""
           enabled: !!modelData.identity && !root.trustLocked
           checked: Model.isTrusted(root.trustedList, modelData)
+          Accessible.description: description !== "" ? description : repositoryPath
           onClicked: root.trustRequested(modelData, !checked)
         }
       }

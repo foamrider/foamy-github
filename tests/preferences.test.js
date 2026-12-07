@@ -74,7 +74,7 @@ test('a row\'s status error and the watcher\'s stop reason translate; diagnostic
   assert.equal(unavailable('fatal: bad object HEAD'), `${nb('Status unavailable')} · fatal: bad object HEAD`)
   assert.equal(Model.repositoryMeta({complete:false, error:inspect}), `Status unavailable · ${inspect}`)
   const stopped = reason => 'Filesystem monitoring stopped: ' + reason
-  const limit = 'Directory watch limit reached. Use timed refresh or select narrower repository folders.'
+  const limit = 'Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders.'
   assert.notEqual(nb(limit), limit)
   assert.notEqual(nb('Filesystem monitoring stopped: %1', ['x']), 'Filesystem monitoring stopped: x')
   assert.equal(Model.watchDetailText(stopped(limit), nb), nb('Filesystem monitoring stopped: %1', [nb(limit)]))
@@ -169,13 +169,18 @@ test('the schema mirrors the manifest schema and defaults', () => {
 test('the service reads settings through the schema: an invalid value is the default, 0 turns refresh off', () => {
   const read = settings => plain(Prefs.values(fields, settings))
   assert.deepEqual(read({}), {inotifyEnabled:true, refreshIntervalSec:30, fetchIntervalSec:900,
-    repositoryFolders:[]})
+    watchLimit:8192, skipLargeRepos:false, repoWatchLimit:4096, repositoryFolders:[]})
   assert.equal(read({refreshIntervalSec:0}).refreshIntervalSec, 0)
   assert.equal(read({refreshIntervalSec:5}).refreshIntervalSec, 5)
   assert.equal(read({refreshIntervalSec:3600}).refreshIntervalSec, 3600)
   // Out of range or the wrong type reads as the default, never a clamp.
   for (const value of [-1, 3601, 30.5, '60', null, true]) assert.equal(read({refreshIntervalSec:value}).refreshIntervalSec, 30, String(value))
   for (const value of [0, 299, 86401, '900']) assert.equal(read({fetchIntervalSec:value}).fetchIntervalSec, 900, String(value))
+  assert.equal(read({watchLimit:16384}).watchLimit, 16384)
+  assert.equal(read({watchLimit:16385}).watchLimit, 8192)
+  assert.equal(read({repoWatchLimit:1024}).repoWatchLimit, 1024)
+  assert.equal(read({repoWatchLimit:8193}).repoWatchLimit, 4096)
+  assert.equal(read({skipLargeRepos:true}).skipLargeRepos, true)
   assert.equal(read({inotifyEnabled:false}).inotifyEnabled, false)
   assert.equal(read({inotifyEnabled:'false'}).inotifyEnabled, true)
 })

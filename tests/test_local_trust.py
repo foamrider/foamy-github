@@ -56,6 +56,58 @@ class LocalTrustTest(HelperTest):
         self.assertEqual(self.call("read"), [local])
 
     @needs_bwrap
+    def test_btrfs_legacy_device_approvals_require_a_new_grant(self):
+        if subprocess.check_output(["stat", "-f", "-c", "%T", self.root], text=True).strip() != "btrfs":
+            self.skipTest("requires a temporary directory on Btrfs")
+        kept = self.entry("kept")
+        stale = self.entry("stale")
+
+        def legacy(entry):
+            path = Path(entry["path"])
+            parts = []
+            for directory, pin in zip((path, path / ".git"), entry["identity"].split("|"), strict=True):
+                meta = directory.stat()
+                parts.append(f"{meta.st_dev}:{meta.st_ino}:{pin.rsplit(':', 1)[1]}")
+            return {**entry, "identity": "|".join(parts)}
+
+        renumbered = legacy(self.entry("renumbered"))
+        renumbered["identity"] = "|".join(
+            f"{int(device) + 1}:{rest}"
+            for device, rest in (part.split(":", 1) for part in renumbered["identity"].split("|"))
+        )
+        previous = legacy(kept)
+        replaced = legacy(stale)
+        Path(stale["path"]).rename(self.root / "old")
+        self.init_repo(stale["path"], commit=False)
+        # Even a matching device, inode and birth time cannot identify a Btrfs subvolume.
+        self.assertEqual(self.call("init", entries=[previous]), [])
+        self.store.write_text(json.dumps([previous, replaced, renumbered]))
+        self.store.with_name("trust-migration-v1").write_text("1\n")
+        saved = self.call("read")
+        self.assertEqual(saved, [previous, replaced, renumbered])
+        self.assertEqual(self.call("read"), saved)
+        (row,) = self.payload(self.local_status([{"path": kept["path"], "depth": 0}], saved))["repos"]
+        self.assertFalse(row["trusted"], "a legacy approval must not authorize the Btrfs checkout")
+        self.assertEqual(self.call("update", before=saved, entries=[kept]), [kept])
+        self.assertEqual(self.call("read"), [kept])
+
+    @needs_bwrap
+    def test_private_approvals_remain_revocable_offline(self):
+        active = self.entry("active")
+        revoked = self.entry("revoked")
+        self.call("init", entries=[active, revoked])
+        marker = self.store.with_name("trust-migration-v1")
+        marker.write_text("1\n")
+        path = self.env["PATH"]
+        self.without_bwrap()
+        self.assertEqual(self.call("read"), [active, revoked])
+        self.assertEqual(self.call("update", before=[active, revoked], entries=[active]), [active])
+        self.assertEqual(marker.read_text(), "1\n")
+        self.env["PATH"] = path
+        self.assertEqual(self.call("read"), [active])
+        self.assertEqual(marker.read_text(), "1\n")
+
+    @needs_bwrap
     def test_revocation_survives_a_missing_checkout_and_repeated_init(self):
         approved = self.entry("approved")
         self.assertEqual(self.call("init", entries=[approved]), [approved])

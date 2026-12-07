@@ -8,7 +8,8 @@
   "Browse for folder": "Browse for folder",
   "Remove folder": "Remove folder",
   "Repository folder %1": "Repository folder %1",
-  "Scan levels for %1": "Scan levels for %1",
+  "Scan depth": "Scan depth",
+  "Only this folder": "Only this folder",
   "%1 levels": {
     "one": "%1 level",
     "other": "%1 levels"
@@ -17,7 +18,7 @@
   "Live monitoring unavailable; using timed refresh.": "Live monitoring unavailable; using timed refresh.",
   "Filesystem monitoring stopped: %1": "Filesystem monitoring stopped: %1",
   "Filesystem watcher exited": "Filesystem watcher exited",
-  "Directory watch limit reached. Use timed refresh or select narrower repository folders.": "Directory watch limit reached. Use timed refresh or select narrower repository folders.",
+  "Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders.": "Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders.",
   "Ignored directory limit reached. Use timed refresh or select narrower repository folders.": "Ignored directory limit reached. Use timed refresh or select narrower repository folders.",
   "Discovery watch limit reached. Select narrower repository folders.": "Discovery watch limit reached. Select narrower repository folders.",
   "Total directory monitoring limit reached. Use timed refresh or select fewer repositories.": "Total directory monitoring limit reached. Use timed refresh or select fewer repositories.",
@@ -224,6 +225,39 @@
   "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.": "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.",
   "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.",
   "%1 · not found": "%1 · not found",
+  "Advanced": "Advanced",
+  "Monitoring and update intervals": "Monitoring and update intervals",
+  "Open advanced settings": "Open advanced settings",
+  "%1 of %2 directory watches in use": "%1 of %2 directory watches in use",
+  "Watch at most": "Watch at most",
+  "In total, across all repositories.": "In total, across all repositories.",
+  "%1 directories": {
+    "one": "%1 directory",
+    "other": "%1 directories"
+  },
+  "Skip large repositories": "Skip large repositories",
+  "Large repositories use timed refresh instead of live monitoring.": "Large repositories use timed refresh instead of live monitoring.",
+  "Large repositories are checked when you refresh or after a remote fetch.": "Large repositories are checked when you refresh or after a remote fetch.",
+  "Skip repositories above": "Skip repositories above",
+  "Watched directories in one repository. A repository above this is skipped even when the total limit has room.": "Watched directories in one repository. A repository above this is skipped even when the total limit has room.",
+  "%1 repositories use timed refresh": {
+    "one": "%1 repository uses timed refresh",
+    "other": "%1 repositories use timed refresh"
+  },
+  "%1 repositories without live monitoring": {
+    "one": "%1 repository without live monitoring",
+    "other": "%1 repositories without live monitoring"
+  },
+  "Not watched live; checked on the refresh interval:": "Not watched live; checked on the refresh interval:",
+  "Checked when you refresh or after a remote fetch:": "Checked when you refresh or after a remote fetch:",
+  "and %1 more": {
+    "one": "and %1 more",
+    "other": "and %1 more"
+  },
+  "How trust works": "How trust works",
+  "Search repositories": "Search repositories",
+  "No trusted or Git LFS repositories": "No trusted or Git LFS repositories",
+  "No repositories match": "No repositories match",
   "The repositories changed, so Pull all didn't start. Try Pull all again.": "The repositories changed, so Pull all didn't start. Try Pull all again.",
   "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.": "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.",
   "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.": "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.",

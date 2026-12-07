@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use foamy_helper::sandbox::{Bwrap, ExecOnly};
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, StatxFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags};
 
 use crate::error::{Error, Result, WithPath};
 use crate::paths;
@@ -275,39 +275,69 @@ fn make_temp_dir(directory: &[u8], prefix: &str) -> Result<Vec<u8>> {
 
 // ---- identities ----------------------------------------------------------------------
 
-/// The inode's birth time in ns (statx), or 0 where the filesystem has none.
-fn birth_time(fd: Option<&OwnedFd>, path: &[u8]) -> Result<i128> {
-    let result = match fd {
-        Some(fd) => rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME),
-        None => rustix::fs::statx(
-            CWD,
-            paths::os(path),
-            AtFlags::SYMLINK_NOFOLLOW,
-            StatxFlags::BTIME,
-        ),
-    };
-    match result {
-        Ok(stat) if stat.stx_mask & StatxFlags::BTIME.bits() != 0 => {
-            Ok(stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128)
-        }
-        Ok(_) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(0),
-        Err(errno) => Err(errno.into()),
+// Linux btrfs_ioctl_fs_info_args is 1024 bytes. FS_INFO returns the filesystem
+// UUID at offset 16, including for a directory in the top-level subvolume.
+fn btrfs_uuid(fd: &OwnedFd) -> std::io::Result<u128> {
+    let mut info = [0_u8; 1024];
+    let request = libc::_IOR::<[u8; 1024]>(0x94, 31);
+    // SAFETY: the kernel writes the fixed-size FS_INFO result to this buffer.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), request, info.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    let mut uuid = [0; 16];
+    uuid.copy_from_slice(&info[16..32]);
+    Ok(u128::from_be_bytes(uuid))
 }
 
-/// `dev:inode:birth time` of a directory (an open fd, or a path without
-/// following a final symlink); "" without a birth time (fail closed).
-fn directory_identity(fd: Option<&OwnedFd>, path: &[u8]) -> Result<String> {
-    let stat = match fd {
-        Some(fd) => rustix::fs::fstat(fd),
-        None => rustix::fs::lstat(paths::os(path)),
-    }?;
-    let born = birth_time(fd, path)?;
-    if born > 0 {
-        Ok(format!("{}:{}:{}", stat.st_dev, stat.st_ino, born))
+// STATX_SUBVOL (Linux 6.10) identifies the containing Btrfs tree. Its
+// inode numbers and birth times can be identical in another snapshot.
+const SUBVOL: u32 = 0x8000;
+
+fn directory_identity(fd: &OwnedFd) -> Result<String> {
+    let flags = StatxFlags::BTIME | StatxFlags::INO | StatxFlags::from_bits_retain(SUBVOL);
+    let stat = match rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, flags) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => return Ok(String::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let uuid = if i128::from(rustix::fs::fstatfs(fd)?.f_type) == i128::from(libc::BTRFS_SUPER_MAGIC)
+    {
+        match btrfs_uuid(fd) {
+            Ok(uuid) => Some(uuid),
+            // An ioctl may be unavailable under user-mode emulation.
+            // Keep read-only status usable without offering a device-based pin.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS)
+                ) =>
+            {
+                return Ok(String::new());
+            }
+            Err(e) => return Err(Error::os(e, None)),
+        }
     } else {
-        Ok(String::new())
+        None
+    };
+    Ok(stat_identity(&stat, uuid))
+}
+
+fn stat_identity(stat: &rustix::fs::Statx, uuid: Option<u128>) -> String {
+    let required = (StatxFlags::BTIME | StatxFlags::INO).bits();
+    let born =
+        i128::from(stat.stx_btime.tv_sec) * 1_000_000_000 + i128::from(stat.stx_btime.tv_nsec);
+    if stat.stx_mask & required != required || born <= 0 {
+        return String::new();
     }
+    let volume = if let Some(uuid) = uuid {
+        if stat.stx_mask & SUBVOL == 0 || stat.stx_subvol == 0 || uuid == 0 {
+            return String::new();
+        }
+        format!("b{uuid:032x}.{}", stat.stx_subvol)
+    } else {
+        rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor).to_string()
+    };
+    format!("{volume}:{}:{born}", stat.stx_ino)
 }
 
 fn combined_identity(parts: Vec<String>) -> String {
@@ -377,21 +407,12 @@ pub fn git_directories(repo: &[u8]) -> Vec<Vec<u8>> {
     directories
 }
 
-/// Which repository this is, beyond its path: device, inode and birth time
-/// of its worktree, Git directory and (if separate) common directory.
-/// Without a birth time there is no identity, so no trust.
+/// Re-open the path with the same directory checks used when the job started.
 pub fn repository_identity(repo: &[u8]) -> String {
-    let directories = git_directories(repo);
-    if directories.is_empty() {
-        return String::new();
+    match pin_readonly(repo) {
+        Ok(Some(pin)) => pin.identity,
+        _ => String::new(),
     }
-    let mut parts = vec![directory_identity(None, repo).unwrap_or_default()];
-    parts.extend(
-        directories
-            .iter()
-            .map(|dir| directory_identity(None, dir).unwrap_or_default()),
-    );
-    combined_identity(parts)
 }
 
 // ---- pins ----------------------------------------------------------------------------
@@ -511,7 +532,7 @@ fn pin_with(repo: &[u8], writable_git: bool) -> Result<Option<Pin>> {
     let identity = combined_identity(
         opened
             .iter()
-            .map(|(fd, path)| directory_identity(Some(fd), path))
+            .map(|(fd, _)| directory_identity(fd))
             .collect::<Result<Vec<_>>>()?,
     );
     let env = vec![
@@ -742,10 +763,7 @@ pub fn current_identity(path: &[u8]) -> String {
     if path.first() != Some(&b'/') {
         return String::new();
     }
-    match pin_readonly(&paths::realpath(path)) {
-        Ok(Some(pin)) => pin.identity.clone(),
-        _ => String::new(),
-    }
+    repository_identity(&paths::realpath(path))
 }
 
 #[cfg(test)]
@@ -781,6 +799,30 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_trust_survives_device_renumbering_but_not_a_different_tree() {
+        let mut stat =
+            rustix::fs::statx(rustix::fs::CWD, ".", AtFlags::empty(), StatxFlags::BTIME).unwrap();
+        stat.stx_mask = (StatxFlags::BTIME | StatxFlags::INO).bits() | SUBVOL;
+        stat.stx_btime.tv_sec = 42;
+        stat.stx_ino = 100;
+        stat.stx_subvol = 257;
+        stat.stx_dev_minor = 54;
+        let approved = stat_identity(&stat, Some(1));
+        assert!(!approved.is_empty());
+        stat.stx_dev_minor = 55;
+        assert_eq!(
+            stat_identity(&stat, Some(1)),
+            approved,
+            "remount invalidated approval"
+        );
+        assert_ne!(stat_identity(&stat, Some(2)), approved);
+        stat.stx_subvol += 1;
+        assert_ne!(stat_identity(&stat, Some(1)), approved);
+        stat.stx_mask &= !SUBVOL;
+        assert!(stat_identity(&stat, Some(1)).is_empty());
+    }
+
+    #[test]
     fn identity_needs_a_birth_time_in_every_part() {
         assert_eq!(
             combined_identity(vec!["1:2:3".into(), "4:5:6".into()]),
@@ -798,7 +840,7 @@ mod tests {
         let dir = test_directory("foamy-github-read-");
         std::fs::write(dir.join("file"), b"0123456789").unwrap();
         std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
-        rustix::fs::mkfifoat(CWD, dir.join("fifo"), Mode::RUSR | Mode::WUSR).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("fifo"), Mode::RUSR | Mode::WUSR).unwrap();
         let base = paths::bytes(&dir).to_vec();
         // On its own thread: an open without O_NONBLOCK waits for a writer
         // forever, and the test must fail, not hang.

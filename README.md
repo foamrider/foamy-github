@@ -68,13 +68,19 @@ IPC: `omarchy-shell foamy.github open|close|toggle|settings|refresh|status`
 
 ## Settings
 
+Select a repository folder to edit its path and search depth. At depth 0 the plugin checks only that folder.
+Open **Advanced** for live monitoring and the local and remote update intervals. The watch usage meter shows how many directory watches the running helper has installed against its total limit. **Trusted repositories** opens the searchable approval list.
+
 | Setting | Default | |
 |---|---|---|
 | Repository folders | none | Folders to search, each with a search depth of 0 to 5 levels (up to 32 folders) |
 | Detect changes automatically | on | Updates through filesystem notifications (inotify); recommended |
-| Refresh every | 30 seconds | Timed refresh; with automatic detection it is only the fallback. **Off** turns polling off |
+| Watch at most | 8,192 | Maximum directory watches across all repositories. Choose 16,384 for a larger collection |
+| Skip large repositories | off | Use timed refresh for a repository above its own directory threshold, even when the total limit has room |
+| Skip repositories above | 4,096 | Applies when skipping large repositories. Repositories at the threshold still get live updates |
+| Refresh every | 30 seconds | Interval for repositories without live updates. **Off** disables timed local checks. A manual refresh or a completed remote fetch still checks local status |
 | Fetch remotes every | 15 minutes | Background `git fetch` of every repository |
-| Trusted repositories | none | Shown when a Git LFS repository or a trusted repository is found. See [Per-repository trust](#per-repository-trust) |
+| Trusted repositories | none | Opens a searchable list of Git LFS repositories and saved approvals. See [Per-repository trust](#per-repository-trust) |
 
 Settings save in place (`bar.shell.updateEntryInline`, else `omarchy bar set`).
 A missing or out-of-range value (say, hand-edited) reads as its default.
@@ -91,10 +97,14 @@ a path Git must expand at runtime, a nonstandard submodule Git directory,
 a symlink in a configured input or submodule Git directory, or a hard-linked
 input file uses the broader metadata walk. It watches physical directories
 inside the existing roots.
-Large caches in these repositories can reach the same watch limit and trigger
-timed refresh. New repositories within the search depth are picked up.
+With **Skip large repositories** on, the watch limit for one repository counts
+the directories the plugin would watch, including Git metadata. Settings lists
+the repositories using timed refresh. Each interval checks their status and
+rechecks the size of one in turn. A repository that fits again resumes live
+updates. Manual refresh rechecks all repositories, including when the network is offline. New repositories within
+the search depth are picked up.
 Opening the popup doesn't rescan while monitoring is live. If monitoring
-fails (for example, the watch limit is reached), the panel explains the
+fails (for example, the remaining live repositories exceed the total limit), the panel explains the
 failure and uses the configured timed refresh. It retries monitoring after
 30 seconds, then 1, 2, 4… up to 30 minutes while it keeps failing.
 
@@ -170,9 +180,9 @@ are off, and objects, refs and the shallow file are written by Git itself.
 Existing tags and `origin/HEAD` are left alone. Reftable, SHA-256, worktrees,
 shallow and partial clones work as usual.
 
-**Pinned repositories.** A repository's directories are opened once, and
-its identity (device, inode, birth time) is taken from those open
-directories. Git then runs in a private mount namespace (`bubblewrap`) where
+**Pinned repositories.** The helper opens the repository's directories once and
+reads each directory's filesystem identity, inode and birth time from its
+open file descriptor. Git then runs in a private mount namespace (`bubblewrap`) where
 the repository's paths are bound to exactly those directories. A rename or
 symlink swap during a check therefore can't make a trusted check run another
 repository's config, and can't redirect a fetch's objects or ref updates. In that namespace the whole filesystem and the worktree are read-only;
@@ -313,13 +323,12 @@ seen.
 - **Trusted:** a quiet **LFS** chip replaces the button. That repository runs its
   own Git config, including LFS, hooks and filters, in automatic checks and
   fetches, so its counts are exact, and Pull all pulls it.
-- **Settings → Trusted repositories** lists every LFS repository found,
+- **Settings → Trusted repositories** opens a list you can search by name or path. It lists every LFS repository found,
   every other repository found that is trusted, and every other saved
   approval, marked "not found" (its checkout is missing, offline or
-  replaced), each with a toggle; the (i) beside the title opens the full
-  explanation inline. A toggle turns trust on only for an LFS repository; for
+  replaced), each with a toggle. The info button next to **How trust works** opens the full explanation. A toggle turns trust on only for an LFS repository; for
   the others it only removes trust (the next Pull all asks again). The
-  section is hidden when there is nothing to list.
+  page shows an empty state when there is nothing to list.
 
 Keep `repositoryFolders` in `shell.json` to share folder choices across machines.
 If its format is invalid, Settings shows an error and locks the folder editor
@@ -339,9 +348,15 @@ runs again without it. Giving trust stops nothing; it applies from the next
 check or fetch.
 
 Trust is stored as the repository's real path (symlinks resolved) plus the
-identity of its Git directory: device, inode and birth time
-in the local file. A moved or renamed repository is untrusted again, and
-so is a different repository that later appears at the same path (deleted and
+identity of its worktree, Git directory and any separate common directory.
+On Btrfs each directory is identified by filesystem UUID, subvolume ID,
+inode and birth time. The kernel can assign a different device number
+after a reboot. Other filesystems keep the device, inode and birth time.
+A Btrfs approval saved with only a device number, inode and birth time needs
+fresh approval because the old record cannot identify the original subvolume.
+Existing private entries remain available to revoke. On other filesystems,
+approvals continue to match the same device, inode and birth time. A moved or renamed repository
+is untrusted again, and so is a different repository at the same path (deleted and
 re-cloned, or swapped in). It shows the LFS button again. On a filesystem
 without a birth time (`statx` reports none), device and inode alone could be
 reused by a replacement, so trust isn't offered there: the row's LFS note and
@@ -378,7 +393,7 @@ subset.
 Checks allow 16 MiB of Git output and 15 seconds per status command, with at
 most four commands at once. Folder discovery allows 256 repositories and
 100,000 directory entries within five seconds per traversal. Monitoring allows
-8,192 watches and 32,768 repository-to-directory associations. Shell messages
+8,192 watches by default (optionally 16,384) and 32,768 repository-to-directory associations. Shell messages
 and cached sync state are limited to 8 MiB. Pull requires a clean, non-diverged
 branch with an upstream and is fast-forward only. Works with any Git host.
 
@@ -508,7 +523,7 @@ python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language 
 python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
 python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
 python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow or failed local save, migration and revocation across a restart
-python3 tests/runtime-watch-limit.py               # real watch limit, timed status and automatic recovery
+python3 tests/runtime-watch-limit.py               # mixed live and timed status, global fallback and recovery
 python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
 python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
 python3 tests/runtime-stored.py                    # invalid shared folder settings and corrupt local approvals are reported and preserved

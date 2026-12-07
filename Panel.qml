@@ -697,7 +697,7 @@ Panel {
         saving: prefs.busy
         settingsError: root.pageError
         retryable: root.retryLocalTrust || (root.settingsError === "" && prefs.canRetry)
-        browsing: root.folderPickActive || folderPicker.running
+        browsing: root.returningFromBrowser
         foldersLocked: root.foldersLocked
         trustLocked: root.trustLocked
         trustPrompt: root.trustPrompt

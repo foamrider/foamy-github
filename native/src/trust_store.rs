@@ -19,7 +19,8 @@ use crate::{git, paths, pin, status};
 // Even 256 maximum-length Unix paths encoded with six-byte JSON escapes fit.
 pub const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const REQUEST_LIMIT: u64 = 2 * FILE_LIMIT + 1024;
-const MARKER: &[u8] = b"1\n";
+const MARKER: &[u8] = b"2\n";
+const DEVICE_MARKER: &[u8] = b"1\n";
 
 fn invalid() -> Failure {
     Failure::coded("INVALID_TRUST", "Invalid trusted repository list")
@@ -49,7 +50,7 @@ fn entries(value: Option<&Json>, legacy: bool) -> Result<Vec<Entry>, Failure> {
             || path.len() > git::MAX_METADATA_BYTES
             || path.contains(&0)
             || (!legacy && paths::normpath(path) != *path)
-            || id.len() > 128
+            || id.len() > status::MAX_IDENTITY_BYTES
             || id.is_empty()
         {
             return Err(invalid());
@@ -161,6 +162,7 @@ fn matches_checkout((path, id): &Entry) -> Result<bool, Failure> {
         return Ok(false);
     }
     match pin::pin_readonly(path) {
+        // A device-only Btrfs approval cannot establish the original subvolume.
         Ok(Some(pin)) => Ok(pin.identity == *id),
         Ok(None) => Err(Failure::coded(
             "UNVERIFIED",
@@ -196,7 +198,7 @@ impl Store {
         let invalid_marker = || Failure::coded("INVALID_STATE", "Invalid trust migration marker");
         let migrated = match read_private(&marker, MARKER.len() as u64) {
             Ok(None) => false,
-            Ok(Some(bytes)) if bytes == MARKER => true,
+            Ok(Some(bytes)) if bytes == MARKER || bytes == DEVICE_MARKER => true,
             Ok(Some(_)) => return Err(invalid_marker()),
             Err(e) if foamy_helper::io::is_over_limit(&e) => return Err(invalid_marker()),
             Err(e) => return Err(e.into()),

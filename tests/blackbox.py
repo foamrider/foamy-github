@@ -289,7 +289,13 @@ class Watch:
         return False
 
     def refresh(self):
-        self.process.stdin.write(b"refresh\n")
+        self.send(b"refresh\n")
+
+    def poll(self):
+        self.send(b"poll\n")
+
+    def send(self, data):
+        self.process.stdin.write(data)
         self.process.stdin.flush()
 
     def close(self):
@@ -567,5 +573,6 @@ os.execve({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]], env)""",
         """--trusted-json for `paths`, each with its identity now."""
         return [{"path": os.fsdecode(path), "identity": self.identity(path)} for path in paths]
 
-    def watch(self, folders, trusted=None, trust_all=False, env=None):
-        return Watch(self, command("watch", *self.options(folders, trusted, trust_all)), env or self.env)
+    def watch(self, folders, trusted=None, trust_all=False, env=None, limits=()):
+        """`limits`: the watcher's own options, e.g. ("--repo-watch-limit", "40")."""
+        return Watch(self, command("watch", *self.options(folders, trusted, trust_all), *limits), env or self.env)

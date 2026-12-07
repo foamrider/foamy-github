@@ -8,7 +8,8 @@
   "Browse for folder": "Velg mappe",
   "Remove folder": "Fjern mappe",
   "Repository folder %1": "Prosjektmappe %1",
-  "Scan levels for %1": "Søkenivåer for %1",
+  "Scan depth": "Søkedybde",
+  "Only this folder": "Bare denne mappen",
   "%1 levels": {
     "one": "%1 nivå",
     "other": "%1 nivåer"
@@ -17,7 +18,7 @@
   "Live monitoring unavailable; using timed refresh.": "Direkteovervåking er utilgjengelig; bruker tidsstyrt oppdatering.",
   "Filesystem monitoring stopped: %1": "Filovervåkingen stoppet: %1",
   "Filesystem watcher exited": "Filovervåkeren avsluttet",
-  "Directory watch limit reached. Use timed refresh or select narrower repository folders.": "Grensen for overvåkede mapper er nådd. Bruk tidsstyrt oppdatering, eller velg mer avgrensede prosjektmapper.",
+  "Directory watch limit reached. Adjust the monitoring limits in Settings or select narrower repository folders.": "Grensen for overvåkede mapper er nådd. Juster grensene under Avansert i innstillingene, eller velg mer avgrensede prosjektmapper.",
   "Ignored directory limit reached. Use timed refresh or select narrower repository folders.": "Grensen for ignorerte mapper er nådd. Bruk tidsstyrt oppdatering, eller velg mer avgrensede prosjektmapper.",
   "Discovery watch limit reached. Select narrower repository folders.": "Grensen for overvåking av nye prosjekter er nådd. Velg mer avgrensede prosjektmapper.",
   "Total directory monitoring limit reached. Use timed refresh or select fewer repositories.": "Den samlede grensen for mappeovervåking er nådd. Bruk tidsstyrt oppdatering, eller velg færre prosjekter.",
@@ -224,6 +225,39 @@
   "Trusted repositories run their own Git settings. Turn trust on here for Git LFS repositories; Pull all asks before it pulls any other.": "Klarerte prosjekter kjører sine egne Git-innstillinger. Slå på klarering her for Git LFS-prosjekter; «Hent alle» spør før det henter andre.",
   "Automatic checks and fetches run Git without a repository's own settings, filters and hooks, so nothing in a repository can run code just by being in these folders. For Git LFS that means files you edited may show as changed until Git refreshes. A trusted repository runs its own Git settings, including LFS, during automatic checks and fetches (in a sandbox that can only write to its Git folder), so its counts are exact, and Pull all pulls it as Git does in a terminal. Pull all asks before it pulls a repository that isn't trusted. Trust applies to the repository at that exact path; moving or renaming it removes the trust.": "Automatiske sjekker og hentinger kjører Git uten prosjektets egne innstillinger, filtre og hooks, så ingenting i et prosjekt kan kjøre kode bare ved å ligge i disse mappene. For Git LFS betyr det at filer du har endret kan vises som endret til Git oppdaterer. Et klarert prosjekt kjører sine egne Git-innstillinger, også LFS, under automatiske sjekker og hentinger (i en sandkasse som bare kan skrive til prosjektets Git-mappe), så tellingene blir nøyaktige, og «Hent alle» henter det slik Git gjør i en terminal. «Hent alle» spør før det henter et prosjekt som ikke er klarert. Klareringen gjelder prosjektet på akkurat den stien; flytter eller gir du det nytt navn, forsvinner klareringen.",
   "%1 · not found": "%1 · ikke funnet",
+  "Advanced": "Avansert",
+  "Monitoring and update intervals": "Overvåking og oppdateringsintervaller",
+  "Open advanced settings": "Åpne avanserte innstillinger",
+  "%1 of %2 directory watches in use": "%1 av %2 mappevakter i bruk",
+  "Watch at most": "Overvåk maksimalt",
+  "In total, across all repositories.": "Totalt, for alle prosjekter.",
+  "%1 directories": {
+    "one": "%1 mappe",
+    "other": "%1 mapper"
+  },
+  "Skip large repositories": "Hopp over store prosjekter",
+  "Large repositories use timed refresh instead of live monitoring.": "Store prosjekter bruker tidsstyrt oppdatering i stedet for direkteovervåking.",
+  "Large repositories are checked when you refresh or after a remote fetch.": "Store prosjekter sjekkes når du oppdaterer, eller etter at Git har hentet fra fjernlageret.",
+  "Skip repositories above": "Hopp over prosjekter over",
+  "Watched directories in one repository. A repository above this is skipped even when the total limit has room.": "Overvåkede mapper i ett prosjekt. Et prosjekt over dette hoppes over selv om den samlede grensen har plass.",
+  "%1 repositories use timed refresh": {
+    "one": "%1 prosjekt bruker tidsstyrt oppdatering",
+    "other": "%1 prosjekter bruker tidsstyrt oppdatering"
+  },
+  "%1 repositories without live monitoring": {
+    "one": "%1 prosjekt uten direkteovervåking",
+    "other": "%1 prosjekter uten direkteovervåking"
+  },
+  "Not watched live; checked on the refresh interval:": "Overvåkes ikke direkte; kontrolleres med oppdateringsintervallet:",
+  "Checked when you refresh or after a remote fetch:": "Sjekkes når du oppdaterer, eller etter at Git har hentet fra fjernlageret:",
+  "and %1 more": {
+    "one": "og %1 til",
+    "other": "og %1 til"
+  },
+  "How trust works": "Slik fungerer klarering",
+  "Search repositories": "Søk i prosjekter",
+  "No trusted or Git LFS repositories": "Ingen klarerte prosjekter eller Git LFS-prosjekter",
+  "No repositories match": "Ingen prosjekter samsvarer med søket",
   "The repositories changed, so Pull all didn't start. Try Pull all again.": "Prosjektene endret seg, så «Hent alle» startet ikke. Prøv «Hent alle» igjen.",
   "%1 was not pulled: Pull all needs bubblewrap (bwrap) to pull safely; pull it from its row.": "%1 ble ikke hentet: «Hent alle» trenger bubblewrap (bwrap) for å hente trygt; hent det fra raden.",
   "%1 was not pulled: Pull all couldn't start its sandbox (bubblewrap); pull it from its row.": "%1 ble ikke hentet: «Hent alle» fikk ikke startet sandkassen sin (bubblewrap); hent det fra raden.",

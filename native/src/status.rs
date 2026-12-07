@@ -156,28 +156,33 @@ pub fn skips_directory(errno: i32) -> bool {
 
 /// Streams a directory's entries; `visit(name, is_dir_not_link, is_link)`.
 /// An error that [`skips_directory`] ends the listing.
-pub fn scan_dir(
+pub fn scan_dir<E: From<Error>>(
     path: &[u8],
     budget: &mut ScanBudget,
-    mut visit: impl FnMut(&[u8], bool, bool) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(&[u8], bool, bool) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     let entries = match std::fs::read_dir(paths::os(path)) {
         Ok(entries) => entries,
         Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
-        Err(error) => return Err(Error::os(error, Some(path))),
+        Err(error) => return Err(Error::os(error, Some(path)).into()),
     };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.raw_os_error().is_some_and(skips_directory) => return Ok(()),
-            Err(error) => return Err(Error::os(error, Some(path))),
+            Err(error) => return Err(Error::os(error, Some(path)).into()),
         };
         budget.check()?;
-        let kind = entry.file_type().ok();
-        let is_link = kind.is_some_and(|kind| kind.is_symlink());
-        let is_dir = kind.is_some_and(|kind| kind.is_dir());
         use std::os::unix::ffi::OsStrExt;
-        visit(entry.file_name().as_bytes(), is_dir, is_link)?;
+        let name = entry.file_name();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) if err.raw_os_error().is_some_and(skips_directory) => continue,
+            Err(err) => {
+                return Err(Error::os(err, Some(&paths::join(path, name.as_bytes()))).into());
+            }
+        };
+        visit(name.as_bytes(), kind.is_dir(), kind.is_symlink())?;
     }
     Ok(())
 }
@@ -247,7 +252,7 @@ fn visit(
     }
     // Respect each configured depth and avoid dependencies and symlink cycles.
     let mut subdirectories = Vec::new();
-    scan_dir(path, budget, |name, is_dir, is_link| {
+    scan_dir::<Error>(path, budget, |name, is_dir, is_link| {
         if name.starts_with(b".") || name == b"node_modules" || is_link {
             return Ok(());
         }
@@ -273,16 +278,32 @@ pub struct Trust {
     pub entries: Vec<(Vec<u8>, String)>,
 }
 
+// Three directory pins fit even with a UUID, subvolume, inode and birth time in each.
+pub(crate) const MAX_IDENTITY_BYTES: usize = 384;
+
 pub(crate) fn identity_ok(identity: &str) -> bool {
-    let parts: Vec<&str> = identity.split('|').collect();
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<_> = identity.split('|').collect();
     (2..=3).contains(&parts.len())
         && parts.iter().all(|part| {
-            let fields: Vec<&str> = part.split(':').collect();
-            fields.len() == 3
-                && fields
-                    .iter()
-                    .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
-                && !fields[2].starts_with('0')
+            let fields: Vec<_> = part.split(':').collect();
+            if fields.len() != 3
+                || !decimal(fields[1])
+                || !decimal(fields[2])
+                || fields[2].starts_with('0')
+            {
+                return false;
+            }
+            decimal(fields[0])
+                || fields[0]
+                    .strip_prefix('b')
+                    .and_then(|key| key.split_once('.'))
+                    .is_some_and(|(uuid, subvol)| {
+                        uuid.len() == 32
+                            && uuid.bytes().all(|b| b.is_ascii_hexdigit())
+                            && decimal(subvol)
+                            && !subvol.starts_with('0')
+                    })
         })
 }
 
@@ -323,7 +344,7 @@ impl Trust {
             let length = pystr::len(identity);
             if !path.starts_with(b"/")
                 || length == 0
-                || length > 128
+                || length > MAX_IDENTITY_BYTES
                 || path.len() > git::MAX_METADATA_BYTES
             {
                 return Err(invalid());
@@ -1072,7 +1093,7 @@ mod tests {
         }
         let mut budget = ScanBudget::with(10);
         let mut seen = 0;
-        let result = scan_dir(paths::bytes(&dir), &mut budget, |_, _, _| {
+        let result = scan_dir::<Error>(paths::bytes(&dir), &mut budget, |_, _, _| {
             seen += 1;
             Ok(())
         });
@@ -1081,13 +1102,13 @@ mod tests {
         // A directory that vanished meanwhile is no error, nor is one whose
         // path is too long to open.
         assert!(
-            scan_dir(b"/nonexistent/foamy", &mut ScanBudget::new(), |_, _, _| Ok(
+            scan_dir::<Error>(b"/nonexistent/foamy", &mut ScanBudget::new(), |_, _, _| Ok(
                 ()
             ))
             .is_ok()
         );
         let deep = [&b"/"[..], &[b'd'; 4096]].concat();
-        assert!(scan_dir(&deep, &mut ScanBudget::new(), |_, _, _| Ok(())).is_ok());
+        assert!(scan_dir::<Error>(&deep, &mut ScanBudget::new(), |_, _, _| Ok(())).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

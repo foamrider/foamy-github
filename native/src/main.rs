@@ -8,6 +8,7 @@
 //! foamy-github-helper [status|fetch|push|pull|pull-all|identity] [REPOSITORY]
 //!                     [--folders-json JSON] [--trusted-json JSON] [--local-trust BYTES | --trust-repository-config]
 //! foamy-github-helper watch --folders-json JSON [--trusted-json JSON] [--local-trust BYTES | --trust-repository-config]
+//!                           [--watch-limit N] [--repo-watch-limit N]
 //! foamy-github-helper trust-store  # bounded read, init, or update request on stdin
 //! foamy-github-helper pick-folder [TITLE [ACCEPT_LABEL]]
 //! ```
@@ -23,7 +24,8 @@
 //!   `{"path": …, "depth": 0..5}`; duplicates merge (larger depth). Default
 //!   `[]` (no folders: nothing is scanned).
 //! - `--trusted-json`: at most 256 `{"path": "/abs", "identity":
-//!   "dev:ino:btime|dev:ino:btime[|dev:ino:btime]"}`; bare strings and
+//!   "volume:ino:btime|volume:ino:btime[|volume:ino:btime]"}`; the volume
+//!   is a device number or `b<filesystem UUID>.<subvolume ID>` on Btrfs. Bare strings and
 //!   identities without a birth time trust nothing. Repositories trusted at
 //!   that real path *and* identity run their own Git config (inside their
 //!   pinned namespace). `--trust-repository-config` (legacy) trusts all and
@@ -32,6 +34,12 @@
 //!   pairs from stdin. Only pairs still present in the private store can be
 //!   used. For Pull all the input contains only the checkout shown for the step.
 //!   A watcher continues to accept refresh messages after these bytes.
+//! - `--watch-limit N` (watch only): the most directories watched in total,
+//!   8192 (the default) to 16384. Reaching it stops the watcher.
+//! - `--repo-watch-limit N` (watch only): the most directories one
+//!   repository may watch, 1 up to the watch limit; 0 (the default) is no
+//!   limit of its own. A repository that needs more is not watched: see
+//!   `watch` below.
 //! - `trust-store`: read, migrate or compare and update approvals using a
 //!   JSON request on stdin. Return the confirmed entries or a structured error.
 //!
@@ -84,6 +92,15 @@
 //!   each batch of filesystem changes (0.3 s window) and after any line on
 //!   stdin (full rescan); EOF on stdin exits 0. A failure prints
 //!   `Filesystem monitoring stopped: <reason>` to stderr and exits 1.
+//!   Each object also has `"timedRepositories"`: the `path` of every
+//!   repository over `--repo-watch-limit`, sorted (`[]` without one). Such
+//!   a repository keeps its row, but no filesystem change updates it. The
+//!   stdin line `poll` (exactly, with its newline) checks those
+//!   repositories only, plans one of them again (in turn, so one that
+//!   shrank is watched again) and is answered by one status object, also
+//!   when there are none. Every other line, `refresh` included, is the full
+//!   rescan, which plans all of them again. A snapshot has
+//!   `watchRequestComplete: true` only when its batch processed stdin.
 //! - `pick-folder`: the desktop's folder chooser (xdg-desktop-portal, see
 //!   `portal.rs`): `{"ok": true, "path"}`, `{"ok": true, "cancelled": true}`
 //!   or `{"ok": false, "code", "error"}` (`INVALID_ARGUMENT`,
@@ -178,7 +195,7 @@ use crate::status::Trust;
 const USAGE: &str = "usage: foamy-github-helper [-h] [--folders-json FOLDERS_JSON] [--trusted-json TRUSTED_JSON] \
 [--local-trust BYTES | --trust-repository-config] [{status,fetch,push,pull,pull-all,identity}] [repository | --repository-json JSON]";
 const WATCH_USAGE: &str = "usage: foamy-github-helper watch [-h] --folders-json FOLDERS_JSON [--trusted-json TRUSTED_JSON] \
-[--local-trust BYTES | --trust-repository-config]";
+[--local-trust BYTES | --trust-repository-config] [--watch-limit N] [--repo-watch-limit N]";
 
 fn eprint_bytes(bytes: &[u8]) {
     let mut stderr = std::io::stderr().lock();
@@ -199,19 +216,41 @@ struct Arguments {
     repository: Option<Vec<u8>>,
     trust_all: bool,
     local_trust_bytes: Option<usize>,
+    limits: watch::Limits,
     help: bool,
 }
 
+/// A plain decimal count: digits only, no sign or space.
+fn count(value: &[u8]) -> Option<usize> {
+    if value.is_empty() || value.len() > 6 || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+const OPTIONS: [&str; 6] = [
+    "--repository-json",
+    "--local-trust",
+    "--folders-json",
+    "--trusted-json",
+    "--trust-repository-config",
+    "--help",
+];
+// Only `watch` knows its limits, so the other commands reject them and
+// keep their unique prefixes (`--repo` still names `--repository-json`).
+const WATCH_OPTIONS: [&str; 8] = [
+    "--repository-json",
+    "--local-trust",
+    "--folders-json",
+    "--trusted-json",
+    "--trust-repository-config",
+    "--help",
+    "--watch-limit",
+    "--repo-watch-limit",
+];
+
 /// argparse's option handling for the three options and `-h`.
-fn parse(args: &[OsString]) -> Result<Arguments, String> {
-    const OPTIONS: [&str; 6] = [
-        "--repository-json",
-        "--local-trust",
-        "--folders-json",
-        "--trusted-json",
-        "--trust-repository-config",
-        "--help",
-    ];
+fn parse(args: &[OsString], options: &[&'static str]) -> Result<Arguments, String> {
     let mut parsed = Arguments::default();
     let mut index = 0;
     let mut only_positionals = false;
@@ -234,7 +273,7 @@ fn parse(args: &[OsString]) -> Result<Arguments, String> {
             Some(at) if arg.starts_with(b"--") => (&arg[..at], Some(arg[at + 1..].to_vec())),
             _ => (arg, None),
         };
-        let matches: Vec<&str> = OPTIONS
+        let matches: Vec<&str> = options
             .iter()
             .copied()
             .filter(|option| option.as_bytes().starts_with(name) && name.len() > 2)
@@ -304,15 +343,40 @@ fn parse(args: &[OsString]) -> Result<Arguments, String> {
                         }
                         parsed.repository = Some(path);
                     }
+                    "--watch-limit" => {
+                        parsed.limits.total = count(&value)
+                            .filter(|n| {
+                                (watch::DEFAULT_WATCHES..=watch::MAX_WATCH_LIMIT).contains(n)
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "argument --watch-limit: expected a number from {} to {}",
+                                    watch::DEFAULT_WATCHES,
+                                    watch::MAX_WATCH_LIMIT
+                                )
+                            })?;
+                    }
+                    "--repo-watch-limit" => {
+                        parsed.limits.repository =
+                            count(&value).ok_or_else(repository_limit_error)?;
+                    }
                     _ => parsed.trusted = Some(value),
                 }
             }
         }
     }
+    // The options can come in either order: compare once both are known.
+    if parsed.limits.repository > parsed.limits.total {
+        return Err(repository_limit_error());
+    }
     if parsed.local_trust_bytes.is_some() && (parsed.trust_all || parsed.trusted.is_some()) {
         return Err("Use only one trust source with --local-trust".into());
     }
     Ok(parsed)
+}
+
+fn repository_limit_error() -> String {
+    "argument --repo-watch-limit: expected 0 or a number up to the watch limit".into()
 }
 
 fn trust_of(parsed: &Arguments) -> Result<Trust, Error> {
@@ -346,7 +410,7 @@ fn main() -> ExitCode {
 }
 
 fn status_main(args: &[OsString]) -> ExitCode {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &OPTIONS) {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(USAGE, &message),
     };
@@ -452,7 +516,7 @@ fn status_main(args: &[OsString]) -> ExitCode {
 }
 
 fn watch_main(args: &[OsString]) -> ExitCode {
-    let parsed = match parse(args) {
+    let parsed = match parse(args, &WATCH_OPTIONS) {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(WATCH_USAGE, &message),
     };
@@ -480,7 +544,8 @@ fn watch_main(args: &[OsString]) -> ExitCode {
     git::install_signal_handlers(|| {});
     let outcome = (|| {
         let trust = trust_of(&parsed)?;
-        let mut watcher = watch::Watcher::new(status::parse_folders(folders)?, trust)?;
+        let mut watcher =
+            watch::Watcher::new(status::parse_folders(folders)?, trust, parsed.limits)?;
         watcher.run()
     })();
     pin::remove_ssh_copies();

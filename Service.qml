@@ -151,6 +151,12 @@ Item {
   readonly property var sync: status.sync || Model.defaultStatus().sync
   readonly property bool inotifyEnabled: preferences.inotifyEnabled
   onInotifyEnabledChanged: Qt.callLater(root.restartWatcher, true)
+  readonly property int watchLimit: preferences.watchLimit
+  readonly property int repoWatchLimit: preferences.skipLargeRepos ? preferences.repoWatchLimit : 0
+  onWatchLimitChanged: if (inotifyEnabled)
+    Qt.callLater(root.restartWatcher, true)
+  onRepoWatchLimitChanged: if (inotifyEnabled)
+    Qt.callLater(root.restartWatcher, true)
   // 0 turns timed refresh off.
   readonly property int refreshIntervalSec: preferences.refreshIntervalSec
   readonly property int fetchIntervalSec: preferences.fetchIntervalSec
@@ -242,7 +248,9 @@ Item {
       runId: ++root.nextRunId,
       folders: root.folderArguments,
       launchTrust: snapshot,
-      command: root.helperCommand(["watch"].concat(root.helperArguments(snapshot)))
+      totalLimit: root.watchLimit,
+      repositoryLimit: root.repoWatchLimit,
+      command: root.helperCommand(["watch", "--watch-limit", String(root.watchLimit), "--repo-watch-limit", String(root.repoWatchLimit)].concat(root.helperArguments(snapshot)))
     })
     var watcher = root.watchProcess
     root.watchStartedAt = Date.now()
@@ -258,15 +266,7 @@ Item {
     if (!root.active || root.helperUnavailable)
       return
     if (watchProcess && watchProcess.running && watchProcess.acceptsOutput()) {
-      if (!root.monitoring) {
-        // Its first scan can predate this request. Wait until the watcher
-        // has read its trust snapshot before sending a rescan on the same pipe.
-        watchProcess.refreshAfterStart = true
-        return
-      }
-      root.refreshing = true
-      watchRefreshDeadline.restart()
-      watchProcess.write("refresh\n")
+      watchProcess.requestUpdate("refresh")
       return
     }
     if (statusProcess.runId !== 0)
@@ -293,7 +293,10 @@ Item {
   // this CPU), "busy" (a refresh, fetch or repository action runs) or
   // "offline" (the network isn't ready). The IPC `refresh` answers this.
   function fetch() {
-    return synchronize()
+    const result = synchronize()
+    if (result === "offline")
+      root.refresh()
+    return result
   }
 
   function fetchWhenIdle() {
@@ -489,9 +492,16 @@ Item {
   Timer {
     interval: Math.max(1, root.refreshIntervalSec) * 1000
     repeat: true
-    running: root.active && root.refreshIntervalSec > 0 && !root.monitoring
+    running: root.active && root.refreshIntervalSec > 0 && (!root.monitoring || root.status.timedRepositories.length > 0)
     triggeredOnStart: false
-    onTriggered: root.refresh()
+    onTriggered: {
+      if (!root.monitoring) {
+        root.refresh()
+      } else if (!root.busy && root.watchProcess && root.watchProcess.acceptsOutput()) {
+        // The watcher owns the full snapshot. Poll only the skipped rows.
+        root.watchProcess.requestUpdate("poll")
+      }
+    }
   }
 
   // A failed watcher keeps the existing interval as fallback and retries with
@@ -584,14 +594,30 @@ Item {
   component Watcher: HelperProcess {
     id: watcher
     property string folders
+    required property int totalLimit
+    required property int repositoryLimit
     property bool retired: false
-    property bool refreshAfterStart: false
+    property bool awaitingReply: false
+    property bool refreshQueued: false
+    function requestUpdate(command) {
+      // A single outstanding request ties the next acknowledgement to this
+      // write. A later full refresh may include edits made since it started.
+      if (!root.monitoring || awaitingReply) {
+        if (command === "refresh")
+          refreshQueued = true
+        return
+      }
+      awaitingReply = true
+      root.refreshing = true
+      watchRefreshDeadline.restart()
+      write(command + "\n")
+    }
     function retire() {
       retired = true
       running = false
     }
     function acceptsOutput() {
-      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && launchTrust === root.trustArguments
+      return watcher === root.watchProcess && root.active && root.inotifyEnabled && !retired && !timedOut && folders === root.folderArguments && launchTrust === root.trustArguments && totalLimit === root.watchLimit && repositoryLimit === root.repoWatchLimit
     }
     stdout: SplitParser {
       onRead: function (line) {
@@ -604,11 +630,14 @@ Item {
         // Applying status emits signals that can unload or change settings.
         if (!watcher.acceptsOutput())
           return
+        if (watcher.awaitingReply && !root.status.watchRequestComplete)
+          return
+        watcher.awaitingReply = false
         watchRefreshDeadline.stop()
         root.monitoring = true
         root.watchFailed = false
-        if (watcher.refreshAfterStart) {
-          watcher.refreshAfterStart = false
+        if (watcher.refreshQueued) {
+          watcher.refreshQueued = false
           root.refresh()
           return
         }
