@@ -23,7 +23,8 @@
 //!   `{"path": …, "depth": 0..5}`; duplicates merge (larger depth). Default
 //!   `[]` (no folders: nothing is scanned).
 //! - `--trusted-json`: at most 256 `{"path": "/abs", "identity":
-//!   "dev:ino:btime|dev:ino:btime[|dev:ino:btime]"}`; bare strings and
+//!   "volume:ino:btime|volume:ino:btime[|volume:ino:btime]"}`; the volume
+//!   is a device number or `b<filesystem UUID>.<subvolume ID>` on Btrfs. Bare strings and
 //!   identities without a birth time trust nothing. Repositories trusted at
 //!   that real path *and* identity run their own Git config (inside their
 //!   pinned namespace). `--trust-repository-config` (legacy) trusts all and

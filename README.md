@@ -170,9 +170,9 @@ are off, and objects, refs and the shallow file are written by Git itself.
 Existing tags and `origin/HEAD` are left alone. Reftable, SHA-256, worktrees,
 shallow and partial clones work as usual.
 
-**Pinned repositories.** A repository's directories are opened once, and
-its identity (device, inode, birth time) is taken from those open
-directories. Git then runs in a private mount namespace (`bubblewrap`) where
+**Pinned repositories.** The helper opens the repository's directories once and
+reads each directory's filesystem identity, inode and birth time from its
+open file descriptor. Git then runs in a private mount namespace (`bubblewrap`) where
 the repository's paths are bound to exactly those directories. A rename or
 symlink swap during a check therefore can't make a trusted check run another
 repository's config, and can't redirect a fetch's objects or ref updates. In that namespace the whole filesystem and the worktree are read-only;
@@ -339,9 +339,14 @@ runs again without it. Giving trust stops nothing; it applies from the next
 check or fetch.
 
 Trust is stored as the repository's real path (symlinks resolved) plus the
-identity of its Git directory: device, inode and birth time
-in the local file. A moved or renamed repository is untrusted again, and
-so is a different repository that later appears at the same path (deleted and
+identity of its worktree, Git directory and any separate common directory.
+On Btrfs each directory is identified by filesystem UUID, subvolume ID,
+inode and birth time. The kernel can assign a different device number
+after a reboot. Other filesystems keep the device, inode and birth time.
+On upgrade, an approval moves to the new identity only when its entire
+previous identity still matches the checkout. An older approval whose
+device already changed needs fresh approval. A moved or renamed repository
+is untrusted again, and so is a different repository at the same path (deleted and
 re-cloned, or swapped in). It shows the LFS button again. On a filesystem
 without a birth time (`statx` reports none), device and inode alone could be
 reused by a replacement, so trust isn't offered there: the row's LFS note and

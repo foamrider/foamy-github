@@ -273,16 +273,32 @@ pub struct Trust {
     pub entries: Vec<(Vec<u8>, String)>,
 }
 
+// Three directory pins fit even with a UUID, subvolume, inode and birth time in each.
+pub(crate) const MAX_IDENTITY_BYTES: usize = 384;
+
 pub(crate) fn identity_ok(identity: &str) -> bool {
-    let parts: Vec<&str> = identity.split('|').collect();
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<_> = identity.split('|').collect();
     (2..=3).contains(&parts.len())
         && parts.iter().all(|part| {
-            let fields: Vec<&str> = part.split(':').collect();
-            fields.len() == 3
-                && fields
-                    .iter()
-                    .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
-                && !fields[2].starts_with('0')
+            let fields: Vec<_> = part.split(':').collect();
+            if fields.len() != 3
+                || !decimal(fields[1])
+                || !decimal(fields[2])
+                || fields[2].starts_with('0')
+            {
+                return false;
+            }
+            decimal(fields[0])
+                || fields[0]
+                    .strip_prefix('b')
+                    .and_then(|key| key.split_once('.'))
+                    .is_some_and(|(uuid, subvol)| {
+                        uuid.len() == 32
+                            && uuid.bytes().all(|b| b.is_ascii_hexdigit())
+                            && decimal(subvol)
+                            && !subvol.starts_with('0')
+                    })
         })
 }
 
@@ -323,7 +339,7 @@ impl Trust {
             let length = pystr::len(identity);
             if !path.starts_with(b"/")
                 || length == 0
-                || length > 128
+                || length > MAX_IDENTITY_BYTES
                 || path.len() > git::MAX_METADATA_BYTES
             {
                 return Err(invalid());

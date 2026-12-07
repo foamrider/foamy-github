@@ -2015,7 +2015,9 @@ class PerRepositoryTrustTest(HelperTest):
         marker = repo / ".git/nobtime.ran"  # writable in the namespace
         run("config", "core.fsmonitor", f"touch {marker}")
         identity = self.identity(repo)
-        self.assertRegex(identity, r"^\d+:\d+:[1-9]\d*(\|\d+:\d+:[1-9]\d*){1,2}$")
+        volume = r"(?:\d+|b[0-9a-f]{32}\.[1-9]\d*)"
+        part = rf"{volume}:\d+:[1-9]\d*"
+        self.assertRegex(identity, rf"^{part}(\|{part}){{1,2}}$")
         worktree, _git = identity.split("|")[:2]
         for reused in (
             "|".join(part.rsplit(":", 1)[0] + ":0" for part in identity.split("|")),
@@ -2035,7 +2037,7 @@ class PerRepositoryTrustTest(HelperTest):
             "not json",
             '[{"path": "rel", "identity": "1"}]',
             '[{"path": "/a"}]',
-            json.dumps([{"path": "/a", "identity": "x" * 129}]),
+            json.dumps([{"path": "/a", "identity": "x" * 385}]),
             json.dumps(["/a"] * 257),
         ):
             with self.subTest(raw=raw[:40]):

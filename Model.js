@@ -319,7 +319,7 @@ function validTrustedList(value) {
   for (var i = 0; i < value.length; i++) {
     var item = value[i]
     if (!item || typeof item.path !== "string" || item.path.charAt(0) !== "/" || item.path.length > 4096
-        || typeof item.identity !== "string" || item.identity === "" || item.identity.length > 128)
+        || typeof item.identity !== "string" || item.identity === "" || item.identity.length > 384)
       return "Trusted repositories must be absolute paths."
   }
   return true
