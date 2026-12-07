@@ -311,7 +311,12 @@ impl Inotify {
 
 /// Worktree directories with tracked or non-ignored paths, and Git status
 /// inputs in the per-worktree and common Git directories.
-fn repository_directories(repo: &Repository, trust: &Trust, limits: Limits) -> Result<Coverage> {
+fn repository_directories(
+    repo: &Repository,
+    trust: &Trust,
+    limits: Limits,
+    previous: Option<&WatchPlan>,
+) -> Result<Coverage> {
     // Couldn't pin (moved, deleted, broken .git pointer): plan hardened,
     // like an untrusted repository, and keep watching the rest.
     let pin = status::trusted_pin(&repo.path, trust).ok().flatten();
@@ -323,7 +328,15 @@ fn repository_directories(repo: &Repository, trust: &Trust, limits: Limits) -> R
         None => match status::untrusted_status_policy(&repo.path) {
             Ok(policy) => policy,
             Err(error) if error.is_inspection() => {
-                return Ok(Coverage::Live(WatchPlan::default()));
+                // If external metadata disappeared, keep watching for its return.
+                let mut recovery = WatchPlan::default();
+                if let Some(previous) = previous {
+                    recovery
+                        .external_git_dirs
+                        .clone_from(&previous.external_git_dirs);
+                    recovery.watch_git_parents()?;
+                }
+                return Ok(Coverage::Live(recovery));
             }
             Err(error) => return Err(error),
         },
@@ -448,12 +461,23 @@ fn plan(
         )?;
     }
     plan.directories = found;
+    plan.external_git_dirs = git_dirs
+        .into_iter()
+        .filter(|dir| !paths::is_relative_to(dir, root))
+        .collect();
+    plan.watch_git_parents()?;
+    if plan.directories.len() > limit {
+        return Err(Stop::Over);
+    }
     Ok(plan)
 }
 
 #[derive(Default)]
 struct WatchPlan {
     directories: BTreeSet<Vec<u8>>,
+    external_git_dirs: Vec<Vec<u8>>,
+    // A parent watched only for these entries must ignore unrelated siblings.
+    parent_entries: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     inputs: BTreeSet<Vec<u8>>,
     on_branch: bool,
     // An input with no known physical name can change the ignore set on any watched edit.
@@ -563,6 +587,33 @@ fn configured_inputs(
 }
 
 impl WatchPlan {
+    fn watch_git_parents(&mut self) -> Result<()> {
+        for dir in &self.external_git_dirs {
+            use std::os::unix::ffi::OsStrExt;
+            let mut child = paths::os(dir);
+            while let Some(parent) = child.parent() {
+                let path = parent.as_os_str().as_bytes();
+                match std::fs::symlink_metadata(parent) {
+                    Ok(meta) if meta.is_dir() => {
+                        if !self.directories.contains(path) {
+                            self.parent_entries
+                                .entry(path.to_vec())
+                                .or_default()
+                                .insert(paths::name(child.as_os_str().as_bytes()));
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.raw_os_error().is_some_and(status::skips_directory) => {}
+                    Err(err) => return Err(Error::os(err, Some(path))),
+                }
+                child = parent;
+            }
+        }
+        self.directories.extend(self.parent_entries.keys().cloned());
+        Ok(())
+    }
+
     /// Watch the nearest existing parent and reclassify a missing or replaced
     /// component. A link makes the physical location ambiguous; never open it.
     fn watch_input(
@@ -998,7 +1049,8 @@ impl Watcher {
             .filter(|path| self.repositories.contains_key(*path))
         {
             let repo = &self.repositories[path];
-            let coverage = repository_directories(repo, &self.trust, self.limits)?;
+            let previous = self.plans.get(path).and_then(Coverage::live);
+            let coverage = repository_directories(repo, &self.trust, self.limits, previous)?;
             self.plans.insert(path.clone(), coverage);
             // Git LFS use is read on a rescan only, not on every status update.
             let lfs = status::uses_lfs(&repo.path);
@@ -1125,19 +1177,23 @@ impl Watcher {
             let head_event =
                 name == b"HEAD" || (name == b"tables.list" && path.ends_with(b"/reftable"));
             for repo in owners {
+                let plan = self.plans.get(repo).and_then(Coverage::live);
+                if let Some(entries) = plan.and_then(|p| p.parent_entries.get(path)) {
+                    if mask & (MOVE_SELF | DELETE_SELF | IGNORED) != 0
+                        || (mask & TOPOLOGY != 0 && entries.contains(name))
+                    {
+                        changes.dirty.insert(repo.clone());
+                        changes.rebuild.insert(repo.clone());
+                    }
+                    continue;
+                }
                 changes.dirty.insert(repo.clone());
                 // A private metadata file can change Git's effective
                 // config or ignore rules, including by atomic replacement.
                 if topology
-                    || self
-                        .plans
-                        .get(repo)
-                        .and_then(Coverage::live)
-                        .is_some_and(|plan| {
-                            plan.indirect_input
-                                || plan.inputs.contains(&file)
-                                || (plan.on_branch && head_event)
-                        })
+                    || plan.is_some_and(|p| {
+                        p.indirect_input || p.inputs.contains(&file) || (p.on_branch && head_event)
+                    })
                 {
                     changes.rebuild.insert(repo.clone());
                 }

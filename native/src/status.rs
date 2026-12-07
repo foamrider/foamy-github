@@ -173,11 +173,16 @@ pub fn scan_dir<E: From<Error>>(
             Err(error) => return Err(Error::os(error, Some(path)).into()),
         };
         budget.check()?;
-        let kind = entry.file_type().ok();
-        let is_link = kind.is_some_and(|kind| kind.is_symlink());
-        let is_dir = kind.is_some_and(|kind| kind.is_dir());
         use std::os::unix::ffi::OsStrExt;
-        visit(entry.file_name().as_bytes(), is_dir, is_link)?;
+        let name = entry.file_name();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) if err.raw_os_error().is_some_and(skips_directory) => continue,
+            Err(err) => {
+                return Err(Error::os(err, Some(&paths::join(path, name.as_bytes()))).into());
+            }
+        };
+        visit(name.as_bytes(), kind.is_dir(), kind.is_symlink())?;
     }
     Ok(())
 }

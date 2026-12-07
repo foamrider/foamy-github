@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import unittest
 
 from blackbox import HelperTest, git_dir_of, subcommand
@@ -746,6 +747,26 @@ class WatcherTest(HelperTest):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=repo)
         self.changed()
         self.assertEqual(self.status_calls(), {str(repo), str(worktree)}, "the common refs belong to both")
+
+    def test_linked_worktree_follows_replacement_of_external_primary_checkout(self):
+        primary = self.init_repo(self.root / "primary", files={"file": "clean"})
+        linked = self.projects / "linked"
+        self.git("worktree", "add", "-b", "linked", str(linked), cwd=primary)
+        self.git("branch", "after", cwd=primary)
+        replacement = self.root / "replacement"
+        shutil.copytree(primary, replacement)
+        self.assertEqual(self.start()["repos"][0]["branch"], "linked")
+        (primary / "unrelated").write_text("outside the linked checkout")
+        self.assertTrue(self.monitor.quiet(), "a primary worktree edit caused a linked status scan")
+        primary.rename(self.root / "previous")
+        replacement.rename(primary)
+        self.assertEqual(self.monitor.settled(timeout=6)["repos"][0]["branch"], "linked")
+        self.git("symbolic-ref", "HEAD", "refs/heads/after", cwd=linked)
+        self.assertEqual(self.monitor.settled(timeout=6)["repos"][0]["branch"], "after")
+        primary.rename(self.root / "absent")
+        self.assertTrue(self.monitor.settled(timeout=6)["repos"][0]["error"])
+        (self.root / "previous").rename(primary)
+        self.assertEqual(self.monitor.settled(timeout=6)["repos"][0]["branch"], "linked")
 
     def test_new_removed_and_replaced_repository_discovery(self):
         self.repository("one")
