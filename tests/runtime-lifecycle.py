@@ -28,7 +28,8 @@ Scenes, one shell, each step waiting on an event (a timeout fails the run):
 - watch: a refresh requested during watcher replacement reaches the new watcher,
   and buffered frames from a retired watcher are ignored.
 - folders: a check that a folder change overtook is never shown; the new
-  folders are checked instead.
+  folders are checked instead. A superseded fetch leaves no completion or
+  error, even if the original folders are selected again.
 - lfs: the row's LFS button, its note and "Trust this repository", with
   the keys: the identity is checked again and the trust saved. The row and
   the LFS button the keys reach draw the keys' accent border, the row
@@ -138,6 +139,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 [ -e "$state/fail127" ] && exit 127
+prior_fetches=$(grep -c "^end fetch " "$state/calls.log" 2>/dev/null)
 echo "start $sub $$ $trust" >> "$state/calls.log"
 trap 'echo "term $sub $$" >> "$state/calls.log"; exit 143' TERM
 if grep -qx deadline "$state/block"; then
@@ -236,10 +238,12 @@ print(store.read_text())
     [ -n "$trust" ] && [ "$trust" != "[]" ] && trusted=true
     label=repo
     case "$folders" in *foamy-other*) label=other ;; esac
+    behind=0
+    [ "$label" = other ] && behind=${prior_fetches:-0}
     failed=0
     synced=$(cat "$state/syncerror" 2>/dev/null)
     [ -n "$synced" ] && failed=1
-    printf '{"ok":true,"repoCount":1,"affectedCount":1,"totals":{"dirtyRepos":1,"failedRepos":%s},"repos":[{"path":"@REPO@","name":"%s","owner":"","label":"%s","branch":"main","upstream":"origin/main","ahead":1,"behind":0,"dirty":true,"dirtyCount":1,"affected":true,"complete":true,"error":"","usesLfs":true,"trusted":%s,"identity":"1:2:3|1:2:3","syncError":"%s"}],"sync":{"stale":false}}\n' "$failed" "$label" "$label" "$trusted" "$synced"
+    printf '{"ok":true,"repoCount":1,"affectedCount":1,"totals":{"dirtyRepos":1,"failedRepos":%s},"repos":[{"path":"@REPO@","name":"%s","owner":"","label":"%s","branch":"main","upstream":"origin/main","ahead":1,"behind":%s,"dirty":true,"dirtyCount":1,"affected":true,"complete":true,"error":"","usesLfs":true,"trusted":%s,"identity":"1:2:3|1:2:3","syncError":"%s"}],"sync":{"stale":false}}\n' "$failed" "$label" "$label" "$behind" "$trusted" "$synced"
     ;;
   fetch) printf '{"ok":true,"failures":[]}\n' ;;
   *) printf '{"ok":true,"message":"done"}\n' ;;
@@ -614,6 +618,80 @@ ShellRoot {
     function(next) {
       panel.settings = settingsWith()
       until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].label === "repo" }, "folders: back to the first folder", next)
+    }
+  ]
+
+  function holdFetch(then) {
+    block(["fetch"], function() {
+      var started = count("start fetch")
+      check(service.fetch() === "ok", "fetch folders: the fetch starts")
+      until(function() { return service.syncing && count("start fetch") > started }, "fetch folders: the helper runs", then)
+    })
+  }
+
+  function changeFoldersDuringFetch(folders, label, then) {
+    panel.settings = settingsWith(folders)
+    until(function() {
+      return service.syncing && !service.refreshing && service.repos.length === 1 && service.repos[0].label === label
+    }, "fetch folders: " + label + " is shown while the fetch is held", then)
+  }
+
+  function releaseSupersededFetch(then) {
+    var ended = count("end fetch")
+    var behind = service.repos[0].behind
+    block([], function() {
+      until(function() { return !service.busy && count("end fetch") > ended }, "fetch folders: the superseded fetch settles", function() {
+        check(service.actionStatus === "", "fetch folders: superseded fetch left action text: " + service.actionStatus)
+        check(service.operationError === "", "fetch folders: superseded fetch left an error: " + service.operationError)
+        until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].behind === behind + 1 },
+          "fetch folders: current rows show the updated remote refs", then)
+      })
+    })
+  }
+
+  readonly property var fetchFolderSteps: [
+    function(next) {
+      holdFetch(function() {
+        changeFoldersDuringFetch(otherFolders, "other", function() {
+          var behind = service.repos[0].behind, scans = count("start status")
+          block(["fetch", "status"], function() {
+            service.refresh()
+            until(function() { return service.refreshing && count("start status") > scans }, "fetch folders: overlapping scan captured old refs", function() {
+              block(["status"], function() {
+                until(function() { return !service.syncing }, "fetch folders: superseded fetch ends during scan", function() {
+                  check(service.actionStatus === "" && service.operationError === "", "fetch folders: superseded fetch did not publish an outcome")
+                  block([], function() {
+                    until(function() { return !service.busy && service.repos[0].behind === behind + 1 },
+                      "fetch folders: a scan after the overlapping fetch shows updated refs", next)
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    },
+    function(next) {
+      failing(["fetch"], function() {
+        holdFetch(function() {
+          changeFoldersDuringFetch(undefined, "repo", function() {
+            changeFoldersDuringFetch(otherFolders, "other", function() { releaseSupersededFetch(next) })
+          })
+        })
+      })
+    },
+    function(next) {
+      failing([], function() {
+        var statuses = count("end status")
+        check(service.fetch() === "ok", "fetch folders: a new fetch can start")
+        until(function() { return !service.busy && count("end status") > statuses }, "fetch folders: the new fetch refreshes status", function() {
+          check(service.actionStatus === "Fetch complete", "fetch folders: a current fetch announces completion: " + service.actionStatus)
+          check(service.operationError === "", "fetch folders: a current fetch leaves no error: " + service.operationError)
+          panel.settings = settingsWith()
+          until(function() { return !service.busy && service.repos.length === 1 && service.repos[0].label === "repo" },
+            "fetch folders: back to the first folder", next)
+        })
+      })
     }
   ]
 
@@ -1275,8 +1353,8 @@ ShellRoot {
 RUNS = [
     (
         "",
-        "[].concat(unloadSteps, watchSteps, trustSteps, folderSteps, lfsSteps, chooserSteps, errorSteps, languageSteps,"
-        " footerSteps, inkSteps, resilienceSteps, ipcSteps)",
+        "[].concat(unloadSteps, watchSteps, trustSteps, folderSteps, fetchFolderSteps, lfsSteps, chooserSteps,"
+        " errorSteps, languageSteps, footerSteps, inkSteps, resilienceSteps, ipcSteps)",
         # A dark theme with a dim red, for the warning line's and the ink
         # scene's contrast checks.
         KIT / "tests/fixtures/themes/dim-red.toml",
