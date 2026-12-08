@@ -56,6 +56,7 @@ test('status parser rejects oversized messages, repository lists and invalid row
     ['a number', '5', false],
     ['null', 'null', false],
     ['an array', '[]', false],
+    ['repos is a string', JSON.stringify({ok:true, repoCount:1, repos:'broken'}), false],
     ['an object without ok', '{}', false],
     ['ok that is not true', JSON.stringify({ok:1, repos:[row]}), false],
     ['ok false', JSON.stringify({ok:false, repos:[row]}), false],
