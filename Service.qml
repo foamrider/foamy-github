@@ -112,7 +112,12 @@ Item {
   }
   readonly property var repositoryFolders: preferences.repositoryFolders
   readonly property string folderArguments: Model.argumentJson(repositoryFolders)
-  onFolderArgumentsChanged: Qt.callLater(root.restartWatcher, true)
+  onFolderArgumentsChanged: {
+    // An intervening selection invalidates the fetch even if the folders change back.
+    if (root.syncing)
+      syncProcess.folderSelectionChanged = true
+    Qt.callLater(root.restartWatcher, true)
+  }
   readonly property alias localTrust: approvals
   LocalTrust {
     id: approvals
@@ -262,15 +267,19 @@ Item {
       root.finishWatch(watcher, -1)
   }
 
-  function refresh() {
+  function refresh(afterFetch = false) {
     if (!root.active || root.helperUnavailable)
       return
     if (watchProcess && watchProcess.running && watchProcess.acceptsOutput()) {
       watchProcess.requestUpdate("refresh")
       return
     }
-    if (statusProcess.runId !== 0)
+    if (statusProcess.runId !== 0) {
+      // That scan may have read the refs before the fetch completed.
+      if (afterFetch === true)
+        root.statusPending = true
       return
+    }
     if (statusProcess.running) {
       root.statusPending = true
       return
@@ -336,6 +345,7 @@ Item {
       return "offline"
     }
     var id = ++root.nextRunId
+    syncProcess.folderSelectionChanged = false
     syncProcess.runId = id
     syncing = true
     operationErrors = []
@@ -786,6 +796,11 @@ Item {
       root.retryScheduledFetch()
       return
     }
+    if (syncProcess.folderSelectionChanged) {
+      root.setActionStatus("")
+      root.refresh(true)
+      return
+    }
     if (root.markUnavailable(exitCode)) {
       root.setActionStatus("")
       return
@@ -815,11 +830,12 @@ Item {
       ]
     }
     actionMessageTimer.restart()
-    root.refresh()
+    root.refresh(true)
   }
 
   HelperProcess {
     id: syncProcess
+    property bool folderSelectionChanged: false
     stdout: StdioCollector {
       id: syncOutput
       waitForEnd: true
