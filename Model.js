@@ -30,6 +30,48 @@ function defaultStatus() {
   }
 }
 
+function normalizeRepository(repo) {
+  if (!repo || typeof repo.complete !== "boolean" || typeof repo.affected !== "boolean")
+    return false
+  if (repo.syncError === undefined) repo.syncError = ""
+  if (repo.usesLfs === undefined) repo.usesLfs = false
+  if (repo.trusted === undefined) repo.trusted = false
+  if (repo.identity === undefined) repo.identity = ""
+  if (typeof repo.usesLfs !== "boolean" || typeof repo.trusted !== "boolean") return false
+  for (var field of ["path", "name", "owner", "label", "branch", "upstream", "error", "syncError", "identity"]) {
+    if (typeof repo[field] !== "string" || repo[field].length > 4096)
+      return false
+  }
+  for (var count of ["ahead", "behind", "dirtyCount"]) {
+    if (!Number.isSafeInteger(repo[count]) || repo[count] < 0)
+      return false
+  }
+  return true
+}
+
+function normalizeWatchStatus(parsed) {
+  if (parsed.watchRequestComplete === undefined) parsed.watchRequestComplete = false
+  if (typeof parsed.watchRequestComplete !== "boolean") return false
+  const usage = parsed.watchUsage
+  if (usage === undefined || usage === null) parsed.watchUsage = null
+  else {
+    if (typeof usage !== "object" || Array.isArray(usage)
+        || !Number.isInteger(usage.limit) || usage.limit < 8192 || usage.limit > 16384
+        || !Number.isInteger(usage.used) || usage.used < 0 || usage.used > usage.limit)
+      return false
+    parsed.watchUsage = {used: usage.used, limit: usage.limit}
+  }
+  if (parsed.timedRepositories === undefined) parsed.timedRepositories = []
+  const timed = parsed.timedRepositories
+  if (!Array.isArray(timed) || timed.length > parsed.repos.length) return false
+  if (timed.length > 0) {
+    const paths = new Set(parsed.repos.map(repo => repo.path))
+    // A timed path must identify one row exactly once in this snapshot.
+    if (!timed.every(path => paths.delete(path))) return false
+  }
+  return true
+}
+
 function parseStatus(raw) {
   if (String(raw || "").length > 8 * 1024 * 1024) return failedStatus("Repository summary is too large. Select fewer repository folders.")
   var text = String(raw || "").trim()
@@ -40,44 +82,11 @@ function parseStatus(raw) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.ok !== true) return failedStatus("Invalid repository status")
     var fallback = defaultStatus()
     parsed.totals = Object.assign({}, fallback.totals, parsed.totals || {})
-    parsed.repos = Array.isArray(parsed.repos) ? parsed.repos : []
+    if (parsed.repos === undefined) parsed.repos = []
+    if (!Array.isArray(parsed.repos)) return failedStatus("Invalid repository status")
     if (parsed.repos.length > 256) return failedStatus("Too many repositories. Select fewer repository folders.")
-    for (var repo of parsed.repos) {
-      if (!repo || typeof repo.complete !== "boolean" || typeof repo.affected !== "boolean")
-        return failedStatus("Invalid repository status")
-      if (repo.syncError === undefined) repo.syncError = ""
-      if (repo.usesLfs === undefined) repo.usesLfs = false
-      if (repo.trusted === undefined) repo.trusted = false
-      if (repo.identity === undefined) repo.identity = ""
-      if (typeof repo.usesLfs !== "boolean" || typeof repo.trusted !== "boolean") return failedStatus("Invalid repository status")
-      for (var field of ["path", "name", "owner", "label", "branch", "upstream", "error", "syncError", "identity"]) {
-        if (typeof repo[field] !== "string" || repo[field].length > 4096)
-          return failedStatus("Invalid repository status")
-      }
-      for (var count of ["ahead", "behind", "dirtyCount"]) {
-        if (!Number.isSafeInteger(repo[count]) || repo[count] < 0)
-          return failedStatus("Invalid repository status")
-      }
-    }
-    if (parsed.watchRequestComplete === undefined) parsed.watchRequestComplete = false
-    if (typeof parsed.watchRequestComplete !== "boolean") return failedStatus("Invalid repository status")
-    const usage = parsed.watchUsage
-    if (usage === undefined || usage === null) parsed.watchUsage = null
-    else {
-      if (typeof usage !== "object" || Array.isArray(usage)
-          || !Number.isInteger(usage.limit) || usage.limit < 8192 || usage.limit > 16384
-          || !Number.isInteger(usage.used) || usage.used < 0 || usage.used > usage.limit)
-        return failedStatus("Invalid repository status")
-      parsed.watchUsage = {used: usage.used, limit: usage.limit}
-    }
-    if (parsed.timedRepositories === undefined) parsed.timedRepositories = []
-    const timed = parsed.timedRepositories
-    if (!Array.isArray(timed) || timed.length > parsed.repos.length) return failedStatus("Invalid repository status")
-    if (timed.length > 0) {
-      const paths = new Set(parsed.repos.map(repo => repo.path))
-      // A timed path must identify one row exactly once in this snapshot.
-      if (!timed.every(path => paths.delete(path))) return failedStatus("Invalid repository status")
-    }
+    if (!parsed.repos.every(normalizeRepository)) return failedStatus("Invalid repository status")
+    if (!normalizeWatchStatus(parsed)) return failedStatus("Invalid repository status")
     parsed.sync = Object.assign({}, fallback.sync, parsed.sync || {})
     parsed.sync.failures = Array.isArray(parsed.sync.failures) ? parsed.sync.failures : []
     parsed.sync.updated = Array.isArray(parsed.sync.updated) ? parsed.sync.updated : []
