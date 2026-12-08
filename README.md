@@ -504,31 +504,7 @@ tests/validate.sh --ci     # what GitHub's runner does: no Quickshell or Omarchy
 tests/validate.sh --fast   # no native tests, no offscreen runtime tests
 ```
 
-`tests/suite.sh` is this repository's part of it: the node tests and the
-unit suite (and on the other architecture without `--fast`, when this machine
-can run it), then, without `--ci` or `--fast`, every runtime test below. The
-individual commands:
-
-The unit tests (Python, dev only) run the helper as a process: this machine's
-binary by default, another one with `FOAMY_HELPER` (the aarch64 build runs
-through qemu binfmt; qemu-user has no Landlock, so those checks skip).
-
-```sh
-node --test tests/model.test.js tests/preferences.test.js
-python3 -m unittest discover -s tests -p 'test_*.py'
-FOAMY_HELPER='["bin/aarch64/foamy-github-helper"]' python3 -m unittest discover -s tests -p 'test_*.py'
-bash tests/stress.sh                               # the unit suite, 40 runs, 4 at a time
-bash tests/kit-check.sh
-python3 ~/GitHub/Personal/foamy-kit/preview/i18n_runtime.py .   # live language switching (the kit's catalog check)
-python3 tests/runtime-panel.py                     # offscreen on 4.5, needs foamy-kit
-python3 tests/runtime-pullall.py                   # Pull all over local Git repositories, a failing and a refused step, trust revoked during the run (also in Norwegian), and opening lazygit
-python3 tests/runtime-trustprompt.py               # Pull all's trust prompt (polling and live monitoring): held keys, Esc, closing, Skip during a refresh, a list or folders that change, Trust and pull by keys, Esc while it waits, trust that doesn't take effect, a slow or failed local save, migration and revocation across a restart
-python3 tests/runtime-watch-limit.py               # mixed live and timed status, global fallback and recovery
-python3 tests/runtime-watcher.py                   # one watcher start at shell start, then a failing watcher's stderr, or none: fake helper, bounded, in English and Norwegian
-python3 tests/runtime-lifecycle.py                 # helper jobs across unload, trust and folder edits, the LFS trust flow, the folder chooser, failures kept on the warning line, push texts in Norwegian, the text under an empty list and IPC (fake helper, fake NetworkManager)
-python3 tests/runtime-stored.py                    # invalid shared folder settings and corrupt local approvals are reported and preserved
-~/GitHub/Personal/foamy-kit/preview/render.py .
-```
-
-The runtime tests and the preview target Omarchy 4.5, the installed
-`/usr/share/omarchy/shell` (`FOAMY_HOST_45` selects another shell tree).
+[tests/suite.sh](tests/suite.sh) lists the model, native and offscreen tests.
+Use `FOAMY_HELPER` to select another helper binary. The aarch64 tests use qemu
+binfmt and skip Landlock checks there. Run `bash tests/stress.sh` to repeat
+the unit tests in parallel.
