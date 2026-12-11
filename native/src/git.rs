@@ -371,10 +371,12 @@ pub fn read_git(
         child
     };
     let pid = child.id() as i32;
-    let timeout_reason = if matches!(run.first_arg(), b"pull" | b"push") {
-        "Git operation timed out. Check the repository in lazygit before retrying."
-    } else {
-        "Git inspection timed out. Open the repository in lazygit and retry."
+    let timeout_reason = match run.first_arg() {
+        b"pull" | b"push" => {
+            "Git operation timed out. Check the repository in lazygit before retrying."
+        }
+        b"fetch" => "Fetch timed out. Check the network, then refresh.",
+        _ => "Git inspection timed out. Open the repository in lazygit and retry.",
     };
     let result = pump(&mut child, deadline, consume, output_limit, timeout_reason);
     let finished = match result {
@@ -403,9 +405,7 @@ pub fn read_git(
                 drop(state);
                 let now = Instant::now();
                 if now >= deadline {
-                    break Err(Error::inspection(
-                        "Git operation timed out. Check the repository in lazygit before retrying.",
-                    ));
+                    break Err(Error::TimedOut(timeout_reason.into()));
                 }
                 thread::sleep((deadline - now).min(Duration::from_millis(2)));
             }
@@ -440,7 +440,7 @@ fn pump(
     while stdout.is_some() || stderr.is_some() {
         let now = Instant::now();
         if now >= deadline {
-            return Err(Error::inspection(timeout_reason));
+            return Err(Error::TimedOut(timeout_reason.into()));
         }
         let left = deadline - now;
         let wait = Timespec {
@@ -731,6 +731,44 @@ mod tests {
     fn metadata_is_bounded() {
         assert!(metadata(vec![b'x'; 4096]).is_ok());
         assert!(metadata(vec![b'x'; 4097]).is_err());
+    }
+
+    #[test]
+    fn a_stalled_fetch_times_out_as_a_network_problem() {
+        let repo = pin::test_directory("foamy-github-fetch-deadline-");
+        let env = [
+            (OsString::from("HOME"), repo.as_os_str().to_owned()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ];
+        let setup = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .env_clear()
+            .envs(env.iter().cloned())
+            .output()
+            .unwrap();
+        assert!(setup.status.success());
+        // A remote that never answers, like a stalled connection.
+        let run = Run::new(
+            repo.as_os_str().as_bytes(),
+            &[b"fetch", b"--upload-pack=sleep 30; :", b"."],
+        )
+        .env(&env)
+        .timeout(1);
+        let error = run_git(&run)
+            .err()
+            .expect("the stalled fetch must time out");
+        assert!(
+            error.is_timed_out(),
+            "a fetch retries only timeouts it can tell apart"
+        );
+        assert_eq!(
+            error.text(),
+            b"Fetch timed out. Check the network, then refresh."
+        );
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]
