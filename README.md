@@ -53,9 +53,12 @@ omarchy plugin add https://github.com/foamrider/foamy-github.git --enable
 The popup lists repositories that need attention: ahead, behind, changed, or
 whose last fetch failed. A failed fetch is shown on the repository's row, in
 red after its status line (for example `main · 10 changed · No origin remote
-configured…`); hover it for the full message. The footer shows how many
-repositories were found, when their status was last updated (hover it for
-the last remote sync), and Refresh, which spins while a fetch runs.
+configured…`); hover it for the full message. A fetch that Git fails or
+that runs past 30 seconds is tried up to three times, after every other
+repository's first attempt, until the sync has run for three minutes.
+The footer shows how many repositories were found, when their status was
+last updated (hover it for the last remote sync), and Refresh, which spins
+while a fetch runs.
 
 Keyboard: arrows or `hjkl` move one cursor through the rows, Pull all (when shown), Settings
 and Refresh (hovering moves the same cursor); Enter activates; `r` refreshes;
