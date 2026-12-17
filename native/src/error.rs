@@ -16,6 +16,10 @@ pub enum Error {
     /// A check that could not produce a complete, trustworthy result
     /// (Python's `InspectionError`, an `OSError` subclass).
     Inspection(Vec<u8>),
+    /// A Git command ran past its deadline. Otherwise an inspection error,
+    /// but a fetch retries it: on a poor network the next attempt often
+    /// gets through.
+    TimedOut(Vec<u8>),
     /// A system call failed (Python's `OSError`), with the path involved.
     Os { errno: i32, path: Option<Vec<u8>> },
     /// Invalid settings (Python's `ValueError`).
@@ -48,13 +52,26 @@ impl Error {
     }
 
     pub fn is_inspection(&self) -> bool {
-        matches!(self, Error::Inspection(_))
+        matches!(self, Error::Inspection(_) | Error::TimedOut(_))
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Error::TimedOut(_))
+    }
+
+    /// A timeout as a plain inspection error, for a local check whose
+    /// timeout another attempt won't fix.
+    pub fn final_timeout(self) -> Error {
+        match self {
+            Error::TimedOut(message) => Error::Inspection(message),
+            other => other,
+        }
     }
 
     /// `str(error)`.
     pub fn text(&self) -> Vec<u8> {
         match self {
-            Error::Inspection(message) => message.clone(),
+            Error::Inspection(message) | Error::TimedOut(message) => message.clone(),
             Error::Value(message) => message.clone().into_bytes(),
             Error::Os { errno, path } => {
                 let mut text = format!("[Errno {errno}] {}", strerror(*errno)).into_bytes();

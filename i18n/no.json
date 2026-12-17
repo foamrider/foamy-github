@@ -166,6 +166,7 @@
   "Could not read the repository's Git config. Open it in lazygit.": "Kunne ikke lese prosjektets Git-oppsett. Åpne det i lazygit.",
   "Could not inspect the repository. Open it in lazygit.": "Kunne ikke kontrollere prosjektet. Åpne det i lazygit.",
   "Git inspection timed out. Open the repository in lazygit and retry.": "Git-kontrollen tok for lang tid. Åpne prosjektet i lazygit, og prøv igjen.",
+  "Fetch timed out. Check the network, then refresh.": "Henting tok for lang tid. Sjekk nettverket, og oppdater.",
   "Git operation timed out. Check the repository in lazygit before retrying.": "Git-operasjonen tok for lang tid. Sjekk prosjektet i lazygit før du prøver igjen.",
   "Git output limit reached. Open the repository in lazygit to inspect its changes.": "Grensen for utdata fra Git er nådd. Åpne prosjektet i lazygit for å se endringene.",
   "Git status entry is too long. Open the repository in lazygit.": "En statuslinje fra Git er for lang. Åpne prosjektet i lazygit.",

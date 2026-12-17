@@ -104,6 +104,17 @@ class GitErrorsTest(HelperTest):
         assert_cataloged(self, "Could not read the origin remote. Check it in lazygit, then refresh.")
 
     @needs_bwrap
+    def test_a_stalled_origin_lookup_ends_the_fetch(self):
+        # Only the network fetch is retried: a local check that runs past
+        # its deadline would stall again.
+        repo = self.init_repo(self.root / "plain")
+        self.git("remote", "add", "origin", "git://127.0.0.1:1/repo", cwd=repo)
+        self.fake("git", ORIGIN_LOOKUP.format(code="  signal.pause()", git=REAL_GIT), interpreter="/usr/bin/python3 -I")
+        result = self.fetched(repo)
+        self.assertEqual(result["message"], "Git inspection timed out. Open the repository in lazygit and retry.")
+        self.assertEqual(result["attempts"], 1)
+
+    @needs_bwrap
     def test_configured_remote_still_fetches(self):
         # Trusted: the repository's own config, no submodule recursion. The fake
         # records its argv in the Git directory (writable in the namespace).
@@ -118,6 +129,26 @@ class GitErrorsTest(HelperTest):
                 f"-C {self.repo} fetch --quiet --prune --no-recurse-submodules origin",
             ],
         )
+
+    @needs_bwrap
+    def test_a_timed_out_fetch_is_retried(self):
+        # On a poor network a fetch can stall past its deadline once and
+        # then get through. The fake receives `-C <repo> fetch …`.
+        self.fake(
+            "git",
+            'if [ "$3" = fetch ]; then\n'
+            '  echo fetch >> "$GIT_DIR/fetches.log"\n'
+            '  [ -e "$GIT_DIR/stalled" ] && exit 0\n'
+            '  touch "$GIT_DIR/stalled"\n'
+            "  exec sleep 60\n"
+            "fi\nexit 0",
+        )
+        result = self.fetched(self.repo, trust_all=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((self.repo / ".git/fetches.log").read_text().splitlines(), ["fetch", "fetch"])
+        # The row's text when every attempt times out (native/src/git.rs
+        # checks that a stalled fetch gives it).
+        assert_cataloged(self, "Fetch timed out. Check the network, then refresh.")
 
     def test_fallback_and_long_diagnostics(self):
         self.assertEqual(self.error("", "Remote unavailable\nTry again"), "Remote unavailable")

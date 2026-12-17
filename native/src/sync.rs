@@ -2,7 +2,8 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use foamy_helper::lock::FileLock;
 
@@ -17,7 +18,15 @@ use crate::status::{self, Folder, Repository, Trust};
 
 const FETCH_TIMEOUT_SECONDS: u64 = 30;
 const PULL_TIMEOUT_SECONDS: u64 = 30 * 60;
-const FETCH_RETRY_DELAYS: [u64; 2] = [2, 5];
+const FETCH_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
+/// No fetch retry starts this long after the sync began. Every repository
+/// gets its first attempt before any retry, so retries never push a sync
+/// past the panel's 5-minute deadline (Service.qml syncTimeoutMs) when the
+/// first attempts alone would have fit.
+const FETCH_RETRY_WINDOW: Duration = Duration::from_secs(180);
+/// Failed repositories that keep their pin (two or three directory
+/// descriptors) for a retry: well inside a 1024-descriptor limit.
+const FETCH_RETRIES_KEPT: usize = 64;
 const FETCH_PATHS: [&[u8]; 17] = [
     b"objects",
     b"objects/pack",
@@ -146,7 +155,8 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
         &Run::new(&repo.path, &[b"ls-remote", b"--get-url", b"origin"])
             .sandbox(true)
             .pin(Some(&readonly)),
-    )?;
+    )
+    .map_err(Error::final_timeout)?;
     if !asked.success() {
         // Git failed or was killed before it said which origin it would
         // use: that is no local origin, and trust would not help.
@@ -165,7 +175,8 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
             &Run::new(&repo.path, &[b"config", b"--get", b"core.sshCommand"])
                 .sandbox(true)
                 .pin(Some(&readonly)),
-        )?;
+        )
+        .map_err(Error::final_timeout)?;
         if !configured.success() || pystr::strip_bytes(&configured.stdout).is_empty() {
             // Else the user's own core.sshCommand.
             env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
@@ -189,15 +200,35 @@ fn overlay_fetch(repo: &Repository, policy: &Policy) -> Result<Option<Finished>>
     Ok(Some(completed))
 }
 
-/// Fetches one repository; any failure becomes this repository's result.
-pub fn fetch_repository(repo: &Repository, trust: &Trust) -> Json {
-    match fetch_inner(repo, trust) {
-        Ok(result) => result,
-        Err(error) => failure(repo, 0, &error.text()),
-    }
+/// A repository set up for this sync. Every attempt goes through the same
+/// pin: a retry must not rediscover the repository, or a `.git` file
+/// rewritten after the pin would send it into another one.
+struct Pinned {
+    pin: Arc<Pin>,
+    policy: Policy,
 }
 
-fn fetch_inner(repo: &Repository, trust: &Trust) -> Result<Json> {
+/// One fetch attempt: `Ok` a final row (fetched, or a failure another
+/// attempt can't fix), `Err` a failure another attempt may get past.
+type Attempt = std::result::Result<Json, Vec<u8>>;
+
+/// Sets the repository up and makes its first attempt; on a failure worth
+/// retrying, also returns the setup for the retries.
+fn fetch_repository(
+    repo: &Repository,
+    trust: &Trust,
+) -> std::result::Result<Json, (Vec<u8>, Box<Pinned>)> {
+    let pinned = match pin_for_fetch(repo, trust) {
+        Ok(Ok(pinned)) => pinned,
+        Ok(Err(row)) => return Ok(row),
+        Err(error) => return Ok(failure(repo, 0, &error.text())),
+    };
+    fetch_attempt(repo, &pinned, 1).map_err(|message| (message, Box::new(pinned)))
+}
+
+/// The pin and policy of every attempt, or the row of a repository that
+/// can't be fetched.
+fn pin_for_fetch(repo: &Repository, trust: &Trust) -> Result<std::result::Result<Pinned, Json>> {
     // Pin first; the trust check, the snapshot and every Git command then
     // go through that one pin.
     let mut pin = status::trusted_pin(&repo.path, trust)?;
@@ -206,17 +237,13 @@ fn fetch_inner(repo: &Repository, trust: &Trust) -> Result<Json> {
         pin = pin::pin_repository(&repo.path)?;
     }
     let Some(pin) = pin else {
-        return Ok(failure(repo, 0, b"Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit."));
+        return Ok(Err(failure(repo, 0, b"Automatic fetch needs bubblewrap (bwrap) to run safely. Fetch this repository in lazygit.")));
     };
     let pin = Arc::new(pin);
-    Ok(fetch_pinned(repo, pin, untrusted))
-}
-
-fn fetch_pinned(repo: &Repository, pin: Arc<Pin>, untrusted: bool) -> Json {
     let policy = if untrusted {
         match config::repository_policy(&repo.path, Some(pin.clone())) {
             Ok(policy) => policy,
-            Err(error) => return failure(repo, 0, &error.text()),
+            Err(error) => return Ok(Err(failure(repo, 0, &error.text()))),
         }
     } else {
         Policy::trusted(pin.clone())
@@ -229,67 +256,135 @@ fn fetch_pinned(repo: &Repository, pin: Arc<Pin>, untrusted: bool) -> Json {
     let remote = git::run_git(&remote_run).ok();
     if !remote.as_ref().is_some_and(Finished::success) {
         // Missing local configuration cannot be fixed by retrying a fetch.
-        return failure(
+        return Ok(Err(failure(
             repo,
             0,
             &git::concise_error(
                 remote.as_ref(),
                 "Could not read the origin remote. Check it in lazygit, then refresh.",
             ),
-        );
+        )));
     }
-    let mut completed: Option<Finished> = None;
-    let mut attempts = 0u64;
-    // Bounded retries inside a small pool: one flaky remote can't stall
-    // every other repository or create a credential storm.
-    for delay in FETCH_RETRY_DELAYS.iter().map(Some).chain([None]) {
-        attempts += 1;
-        let result = if policy.sandboxed {
-            overlay_fetch(repo, &policy)
-        } else {
-            check_fetch_paths(&pin, false).and_then(|()| {
-                git::run_git(
-                    &Run::new(&repo.path, &fetch_args(&policy))
-                        .timeout(FETCH_TIMEOUT_SECONDS)
-                        .config(&policy.fetch)
-                        .env(&policy.fetch_env)
-                        .pin(policy.pin.as_deref()),
-                )
-                .map(Some)
-            })
-        };
-        completed = match result {
-            Ok(completed) => completed,
-            Err(error) if error.is_inspection() => return failure(repo, attempts, &error.text()),
-            Err(_) => None,
-        };
-        if completed.as_ref().is_some_and(Finished::success) {
-            return Json::Obj(
-                Obj::new()
-                    .with("path", repo.path.clone())
-                    .with("name", repo.name.clone())
-                    .with("label", repo.label.clone())
-                    .with("ok", true)
-                    .with("attempts", attempts),
-            );
-        }
-        if let Some(delay) = delay {
-            std::thread::sleep(Duration::from_secs(*delay));
-        }
-    }
-    Json::Obj(
-        Obj::new()
-            .with("path", repo.path.clone())
-            .with("name", repo.name.clone())
-            .with("label", repo.label.clone())
-            .with("ok", false)
-            .with("operation", "fetch")
-            .with(
-                "message",
-                git::concise_error(completed.as_ref(), "fetch failed"),
+    Ok(Ok(Pinned { pin, policy }))
+}
+
+/// One fetch through the repository's pin (`attempt` counts from 1).
+fn fetch_attempt(repo: &Repository, pinned: &Pinned, attempt: u64) -> Attempt {
+    let Pinned { pin, policy } = pinned;
+    let result = if policy.sandboxed {
+        overlay_fetch(repo, policy)
+    } else {
+        check_fetch_paths(pin, false).and_then(|()| {
+            git::run_git(
+                &Run::new(&repo.path, &fetch_args(policy))
+                    .timeout(FETCH_TIMEOUT_SECONDS)
+                    .config(&policy.fetch)
+                    .env(&policy.fetch_env)
+                    .pin(policy.pin.as_deref()),
             )
-            .with("attempts", attempts),
-    )
+            .map(Some)
+        })
+    };
+    attempt_outcome(repo, attempt, result)
+}
+
+/// What one fetch attempt's result means.
+fn attempt_outcome(repo: &Repository, attempt: u64, result: Result<Option<Finished>>) -> Attempt {
+    match result {
+        Ok(Some(completed)) if completed.success() => Ok(Json::Obj(
+            Obj::new()
+                .with("path", repo.path.clone())
+                .with("name", repo.name.clone())
+                .with("label", repo.label.clone())
+                .with("ok", true)
+                .with("attempts", attempt),
+        )),
+        Ok(completed) => Err(git::concise_error(completed.as_ref(), "fetch failed")),
+        Err(error) if error.is_timed_out() => Err(error.text()),
+        Err(error) if error.is_inspection() => Ok(failure(repo, attempt, &error.text())),
+        Err(_) => Err(git::concise_error(None, "fetch failed")),
+    }
+}
+
+/// When failed attempts are retried.
+struct Retries<'a> {
+    /// The pause before each retry round.
+    delays: &'a [Duration],
+    /// No retry starts at or after this.
+    until: Instant,
+    /// At most this many items keep their state (a repository's pin and
+    /// its open directories) for a retry; the others keep their first
+    /// failure, so failures can't use up the descriptors later first
+    /// attempts need.
+    max_kept: usize,
+    clock: &'a (dyn Fn() -> Instant + Sync),
+}
+
+/// Makes `first` attempt for every item, then retries each one that failed
+/// with `retry` (given the state its first attempt returned) as `retries`
+/// allows; `failed` makes the row of an item whose last attempt failed. A
+/// whole round first and retries after it: one stalled remote can't hold a
+/// worker through all its retries while other repositories wait, and a
+/// flaky remote can't create a credential storm. Rows are in item order.
+fn with_retries<T: Sync, S: Send + Sync>(
+    items: &[T],
+    retries: &Retries<'_>,
+    first: impl Fn(&T) -> std::result::Result<Json, (Vec<u8>, S)> + Sync,
+    retry: impl Fn(&T, &S, u64) -> Attempt + Sync,
+    failed: impl Fn(&T, u64, &[u8]) -> Json,
+) -> Vec<Json> {
+    let clock = retries.clock;
+    let kept = AtomicUsize::new(0);
+    let first_round = status::parallel(items, |item| match first(item) {
+        Ok(row) => Ok(row),
+        // Over the budget the state is dropped here, in the worker.
+        Err((message, state)) => {
+            let keep = kept.fetch_add(1, Ordering::Relaxed) < retries.max_kept;
+            Err((message, keep.then_some(state)))
+        }
+    });
+    let mut rows: Vec<Option<Json>> = Vec::with_capacity(items.len());
+    // (item index, attempts so far, last failure, state)
+    let mut pending = Vec::new();
+    for (index, result) in first_round.into_iter().enumerate() {
+        match result {
+            Ok(row) => rows.push(Some(row)),
+            Err((message, Some(state))) => {
+                rows.push(None);
+                pending.push((index, 1u64, message, state));
+            }
+            Err((message, None)) => rows.push(Some(failed(&items[index], 1, &message))),
+        }
+    }
+    for delay in retries.delays {
+        if pending.is_empty() || clock() + *delay >= retries.until {
+            break;
+        }
+        std::thread::sleep(*delay);
+        let retried = status::parallel(&pending, |(index, attempts, _, state)| {
+            // Checked per retry: a long round must not start retries late.
+            if clock() >= retries.until {
+                return None;
+            }
+            Some(retry(&items[*index], state, attempts + 1))
+        });
+        let mut still = Vec::new();
+        for (entry, result) in pending.into_iter().zip(retried) {
+            let (index, attempts, message, state) = entry;
+            match result {
+                None => still.push((index, attempts, message, state)),
+                Some(Ok(row)) => rows[index] = Some(row),
+                Some(Err(message)) => still.push((index, attempts + 1, message, state)),
+            }
+        }
+        pending = still;
+    }
+    for (index, attempts, message, _) in pending {
+        rows[index] = Some(failed(&items[index], attempts, &message));
+    }
+    rows.into_iter()
+        .map(|row| row.expect("every item has a row"))
+        .collect()
 }
 
 // ---- the sync lock and marker ----------------------------------------------------------
@@ -339,6 +434,7 @@ fn now() -> i64 {
 /// `fetch`: every repository, at most four at a time; the result is cached
 /// in sync-state.json (atomically, 0600).
 pub fn synchronize(folders: &[Folder], trust: &Trust) -> Result<Obj> {
+    let retry_until = Instant::now() + FETCH_RETRY_WINDOW;
     let Some(_lock) = lock()? else {
         return Ok(busy());
     };
@@ -347,7 +443,19 @@ pub fn synchronize(folders: &[Folder], trust: &Trust) -> Result<Obj> {
     let repositories = status::collect_repositories(folders)?;
     let now = now();
     let previous = status::read_sync_state()?;
-    let results = status::parallel(&repositories, |repo| fetch_repository(repo, trust));
+    let retries = Retries {
+        delays: &FETCH_RETRY_DELAYS,
+        until: retry_until,
+        max_kept: FETCH_RETRIES_KEPT,
+        clock: &Instant::now,
+    };
+    let results = with_retries(
+        &repositories,
+        &retries,
+        |repo| fetch_repository(repo, trust),
+        |repo, pinned, attempt| fetch_attempt(repo, pinned, attempt),
+        failure,
+    );
     // A stop signal kills Git before the process exits, so the fetches it
     // cut short fail at once; such failures must not replace the cache.
     git::wait_if_terminating();
@@ -640,4 +748,182 @@ pub fn repository_action(
             vec![Json::from(commits), Json::from(label.clone())],
         )
         .with("count", commits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fetch_that_keeps_timing_out_says_so_and_local_failures_end_it() {
+        let repo = Repository {
+            path: b"/r".to_vec(),
+            name: b"r".to_vec(),
+            owner: Vec::new(),
+            label: b"r".to_vec(),
+        };
+        let finished = |code: i32, stderr: &[u8]| Finished {
+            code,
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        };
+        let timeout = b"Fetch timed out. Check the network, then refresh.";
+        let unreachable = b"fatal: unable to access 'https://x/': Could not resolve host: x\n";
+        // (one attempt's result, retried, the row's message; "" for success)
+        let cases: [(Result<Option<Finished>>, bool, &str); 5] = [
+            (Ok(Some(finished(0, b""))), false, ""),
+            (
+                Ok(Some(finished(128, unreachable))),
+                true,
+                "fatal: unable to access 'https://x/': Could not resolve host: x",
+            ),
+            (
+                Err(Error::TimedOut(timeout.to_vec())),
+                true,
+                "Fetch timed out. Check the network, then refresh.",
+            ),
+            (
+                Err(Error::os(std::io::Error::from_raw_os_error(11), None)),
+                true,
+                "fetch failed",
+            ),
+            (
+                Err(Error::inspection("Automatic fetch skipped: x")),
+                false,
+                "Automatic fetch skipped: x",
+            ),
+        ];
+        for (result, retried, message) in cases {
+            let outcome = attempt_outcome(&repo, 3, result);
+            assert_eq!(outcome.is_err(), retried, "{message}");
+            let Json::Obj(row) = outcome.unwrap_or_else(|text| failure(&repo, 3, &text)) else {
+                panic!("a row is an object");
+            };
+            assert_eq!(row.get("attempts"), Some(&Json::from(3u64)));
+            let ok = message.is_empty();
+            assert_eq!(row.get("ok"), Some(&Json::Bool(ok)));
+            if !ok {
+                assert_eq!(row.get("message"), Some(&Json::from(message)), "{message}");
+            }
+        }
+    }
+
+    /// Each item's attempts: `Some(n)` succeeds at attempt n, `None` is a
+    /// failure another attempt can't fix; every other attempt stalls. The
+    /// state each retry gets must be the one its first attempt made.
+    /// Returns the rows and the attempt numbers in the order they started.
+    fn run(items: &[(&str, Option<u64>)], retries: &Retries<'_>) -> (Vec<String>, Vec<u64>) {
+        let started = std::sync::Mutex::new(Vec::new());
+        let outcome = |&(name, success): &(&str, Option<u64>), attempt: u64| {
+            started.lock().unwrap().push(attempt);
+            match success {
+                None => Ok(Json::from(format!("{name} refused"))),
+                Some(n) if n == attempt => Ok(Json::from(format!("{name} fetched at {attempt}"))),
+                Some(_) => Err(format!("{name} stalled").into_bytes()),
+            }
+        };
+        let rows = with_retries(
+            items,
+            retries,
+            |item| outcome(item, 1).map_err(|message| (message, item.0.to_string())),
+            |item, state, attempt| {
+                assert_eq!(state, item.0, "a retry got another item's state");
+                outcome(item, attempt)
+            },
+            |&(name, _), attempts, message| {
+                Json::from(format!(
+                    "{} after {attempts} ({name})",
+                    String::from_utf8_lossy(message)
+                ))
+            },
+        )
+        .iter()
+        .map(|row| String::from_utf8(crate::json::to_string(row)).unwrap())
+        .collect();
+        (rows, started.into_inner().unwrap())
+    }
+
+    fn retries(
+        until: Instant,
+        max_kept: usize,
+        clock: &(dyn Fn() -> Instant + Sync),
+    ) -> Retries<'_> {
+        Retries {
+            delays: &[Duration::ZERO, Duration::ZERO],
+            until,
+            max_kept,
+            clock,
+        }
+    }
+
+    #[test]
+    fn failed_fetches_are_retried_after_every_first_attempt() {
+        let items = [
+            ("flaky", Some(2)),
+            ("down", Some(9)),
+            ("refused", None),
+            ("ok", Some(1)),
+            ("late", Some(3)),
+        ];
+        let open = Instant::now() + Duration::from_secs(60);
+        let (rows, started) = run(&items, &retries(open, 64, &Instant::now));
+        assert_eq!(
+            rows,
+            [
+                "\"flaky fetched at 2\"",
+                "\"down stalled after 3 (down)\"",
+                "\"refused refused\"",
+                "\"ok fetched at 1\"",
+                "\"late fetched at 3\"",
+            ]
+        );
+        assert_eq!(
+            started[..5],
+            [1; 5],
+            "a retry started before every first attempt"
+        );
+        assert!(started[5..].iter().all(|&attempt| attempt > 1));
+        // After the window every repository keeps its first attempt.
+        let (rows, _) = run(&items, &retries(Instant::now(), 64, &Instant::now));
+        assert_eq!(
+            rows[..2],
+            [
+                "\"flaky stalled after 1 (flaky)\"",
+                "\"down stalled after 1 (down)\""
+            ]
+        );
+    }
+
+    #[test]
+    fn the_window_closes_during_a_round_and_retries_are_bounded() {
+        let stalled = [
+            ("a", None::<u64>),
+            ("b", None),
+            ("c", None),
+            ("d", None),
+            ("e", None),
+            ("f", None),
+        ]
+        .map(|(name, _)| (name, Some(9)));
+        let count = |rows: &[String], attempts: &str| {
+            rows.iter().filter(|row| row.contains(attempts)).count()
+        };
+        // Every clock reading is a second later: the round check reads 0 s,
+        // two retries read 1 s and 2 s, and the rest read 3 s or later.
+        let base = Instant::now();
+        let readings = AtomicUsize::new(0);
+        let clock =
+            move || base + Duration::from_secs(readings.fetch_add(1, Ordering::SeqCst) as u64);
+        let (rows, _) = run(
+            &stalled,
+            &retries(base + Duration::from_secs(3), 64, &clock),
+        );
+        assert_eq!(count(&rows, "after 2 "), 2, "{rows:?}");
+        assert_eq!(count(&rows, "after 1 "), 4, "{rows:?}");
+        // Only `max_kept` failures keep their state for a retry.
+        let open = Instant::now() + Duration::from_secs(60);
+        let (rows, _) = run(&stalled, &retries(open, 2, &Instant::now));
+        assert_eq!(count(&rows, "after 3 "), 2, "{rows:?}");
+        assert_eq!(count(&rows, "after 1 "), 4, "{rows:?}");
+    }
 }
